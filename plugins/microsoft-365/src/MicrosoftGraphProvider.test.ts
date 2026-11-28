@@ -611,7 +611,7 @@ describe("MicrosoftGraphProvider contract", () => {
     }
   });
 
-  it("hints the previously connected account when adding abilities", async () => {
+  it("shows the account picker without an account hint when adding abilities", async () => {
     const secrets = memorySecrets();
     secrets.values.set(
       MICROSOFT_GRAPH_SECRET_SUFFIX,
@@ -634,7 +634,9 @@ describe("MicrosoftGraphProvider contract", () => {
     const graph = provider(secrets.service, vi.fn() as unknown as typeof fetch);
     const flow = await graph.connect(["calendar.read"], lifecycle());
     const { url } = flowParameters(flow);
-    expect(url.searchParams.get("login_hint")).toBe("person@example.edu");
+    // Entra rejects prompt=select_account together with an account hint.
+    expect(url.searchParams.has("login_hint")).toBe(false);
+    expect(url.searchParams.get("prompt")).toBe("select_account");
     expect(url.searchParams.get("scope")).toBe("offline_access Calendars.Read Mail.Read");
     await graph.close();
   });
@@ -889,6 +891,98 @@ describe("MicrosoftGraphProvider contract", () => {
       state: "pending",
     });
     await graph.close();
+  });
+
+  it("lets a replacement sign-in finish when a replaced poll's code is redeemed late", async () => {
+    const secrets = memorySecrets();
+    let release!: () => void;
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let tokenCalls = 0;
+    const fetchImplementation = (async () => {
+      tokenCalls += 1;
+      if (tokenCalls === 1) {
+        markStarted();
+        await gate;
+        return jsonResponse(tokenBody("offline_access Mail.Read", "replaced"));
+      }
+      return jsonResponse(tokenBody("offline_access Calendars.Read", "replacement"));
+    }) as typeof fetch;
+    const graph = provider(secrets.service, fetchImplementation);
+    const older = await graph.connect(["mail.read"], lifecycle());
+    await approve(older);
+    const olderPoll = graph.poll(older.flowId, lifecycle());
+    await started;
+    const newer = await graph.connect(["calendar.read"], lifecycle());
+    release();
+    await expect(olderPoll).rejects.toThrow(/superseded/u);
+    expect(secrets.values.has(MICROSOFT_GRAPH_SECRET_SUFFIX)).toBe(false);
+    await expect(graph.status()).resolves.toMatchObject({ state: "connecting" });
+    await approve(newer);
+    await expect(graph.poll(newer.flowId, lifecycle())).resolves.toMatchObject({
+      state: "connected",
+    });
+    await expect(graph.status()).resolves.toMatchObject({
+      state: "connected",
+      grantedCapabilities: ["calendar.read"],
+    });
+  });
+
+  it("does not redeem a code once a newer Connect replaced its flow during admission", async () => {
+    const secrets = memorySecrets();
+    const fetchImplementation = vi.fn(async () =>
+      jsonResponse(tokenBody("offline_access Mail.Read")),
+    );
+    const graph = provider(secrets.service, fetchImplementation as unknown as typeof fetch);
+    const older = await graph.connect(["mail.read"], lifecycle());
+    await approve(older);
+    let admit!: () => void;
+    const admission = new Promise<void>((resolve) => {
+      admit = resolve;
+    });
+    const controller = new AbortController();
+    const olderPoll = graph.poll(older.flowId, {
+      signal: controller.signal,
+      beginCommit: async () => {
+        await admission;
+        return controller.signal;
+      },
+    });
+    const newer = await graph.connect(["calendar.read"], lifecycle());
+    admit();
+    await expect(olderPoll).rejects.toThrow(/superseded/u);
+    expect(fetchImplementation).not.toHaveBeenCalled();
+    await expect(graph.poll(newer.flowId, lifecycle())).resolves.toMatchObject({
+      state: "pending",
+    });
+    await graph.close();
+  });
+
+  it("still reports expiry after the expiry timer ended the sign-in", async () => {
+    const secrets = memorySecrets();
+    const graph = provider(secrets.service, vi.fn() as unknown as typeof fetch);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const flow = await graph.connect(["mail.read"], lifecycle());
+      const { redirectUri, state } = flowParameters(flow);
+      await vi.advanceTimersByTimeAsync(10 * 60_000 + 1);
+      vi.useRealTimers();
+      await expect(callback(redirectUri, { code: value("late"), state })).rejects.toThrow();
+      await expect(graph.poll(flow.flowId, lifecycle())).resolves.toEqual({
+        state: "expired",
+        retryAfterSeconds: null,
+        message: "Sign-in expired. Start again.",
+      });
+      await expect(graph.poll(flow.flowId, lifecycle())).rejects.toThrow(/not found/u);
+    } finally {
+      vi.useRealTimers();
+      await graph.close();
+    }
   });
 
   it("rejects a connect snapshot made stale by an overlapping credential commit", async () => {

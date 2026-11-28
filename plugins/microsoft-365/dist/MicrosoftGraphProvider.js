@@ -19,6 +19,7 @@ const FLOW_LIFETIME_MS = 10 * 60_000;
 const FLOW_CALLBACK_CLAIM_MS = 60_000;
 const FLOW_POLL_SECONDS = 2;
 const LISTENER_BIND_ATTEMPTS = 5;
+const MAX_LAPSED_FLOWS = 8;
 const OUTLOOK_WEB_HOSTS = new Set(["outlook.office.com", "outlook.office365.com"]);
 const TEAMS_WEB_HOSTS = new Set(["teams.cloud.microsoft", "teams.microsoft.com"]);
 // OneDrive for Business web and pre-authenticated download URLs live on the tenant's own
@@ -1594,6 +1595,8 @@ export class MicrosoftGraphProvider {
     #fetch;
     #requestTimeoutMs;
     #pending = new Map();
+    /** Flows a timer ended, so their next poll can still say the sign-in expired. Bounded. */
+    #lapsed = new Set();
     #polling = new Set();
     #requestControllers = new Set();
     #accessToken = null;
@@ -1700,6 +1703,19 @@ export class MicrosoftGraphProvider {
         flow.closePromise ??= Promise.all(flow.servers.map(closeServer)).then(() => undefined);
         return flow.closePromise;
     }
+    /** Ends a flow from a timer, keeping only its ID so the next poll reports expiry. */
+    #lapse(flow) {
+        if (this.#pending.get(flow.flowId) !== flow || this.#polling.has(flow.flowId))
+            return;
+        this.#pending.delete(flow.flowId);
+        this.#lapsed.add(flow.flowId);
+        for (const flowId of this.#lapsed) {
+            if (this.#lapsed.size <= MAX_LAPSED_FLOWS)
+                break;
+            this.#lapsed.delete(flowId);
+        }
+        void this.#closeFlowListener(flow, true);
+    }
     async #removeFlow(flowId) {
         const flow = this.#pending.get(flowId);
         if (!flow)
@@ -1773,12 +1789,7 @@ export class MicrosoftGraphProvider {
             flow.callback = { kind: "code", code };
             flow.callbackExpiresAt = Date.now() + FLOW_CALLBACK_CLAIM_MS;
             clearTimeout(flow.timer);
-            flow.timer = setTimeout(() => {
-                if (this.#pending.get(flow.flowId) === flow && !this.#polling.has(flow.flowId)) {
-                    this.#pending.delete(flow.flowId);
-                    void this.#closeFlowListener(flow, true);
-                }
-            }, FLOW_CALLBACK_CLAIM_MS);
+            flow.timer = setTimeout(() => this.#lapse(flow), FLOW_CALLBACK_CLAIM_MS);
             flow.timer.unref?.();
             this.#writeCallbackPage(response, 200, "Microsoft 365 sign-in received.");
         }
@@ -1848,10 +1859,8 @@ export class MicrosoftGraphProvider {
         if (servers === null)
             throw new Error("Microsoft loopback listener could not find a port.");
         const timer = setTimeout(() => {
-            if (flow && this.#pending.get(input.flowId) === flow) {
-                this.#pending.delete(input.flowId);
-                void this.#closeFlowListener(flow, true);
-            }
+            if (flow)
+                this.#lapse(flow);
         }, Math.max(1, input.expiresAt - Date.now()));
         timer.unref?.();
         flow = {
@@ -1929,6 +1938,18 @@ export class MicrosoftGraphProvider {
             const now = Date.now();
             const expired = [...this.#pending.values()].filter((flow) => this.#flowExpired(flow, now) && !this.#polling.has(flow.flowId));
             await Promise.all(expired.map((flow) => this.#removeFlow(flow.flowId)));
+            if (this.#closed ||
+                this.#disconnecting ||
+                this.#uncertainCredentialState ||
+                generation !== this.#generation ||
+                credentialRevision !== this.#credentialRevision) {
+                return {
+                    state: "error",
+                    accountLabel: null,
+                    grantedCapabilities: [],
+                    message: "Microsoft connection state changed while status was being checked.",
+                };
+            }
             if (!credential) {
                 return {
                     state: this.#pending.size > 0 ? "connecting" : "not_connected",
@@ -2043,12 +2064,8 @@ export class MicrosoftGraphProvider {
         authorizationUrl.searchParams.set("state", state);
         authorizationUrl.searchParams.set("code_challenge", codeChallenge);
         authorizationUrl.searchParams.set("code_challenge_method", "S256");
+        // Always show the account picker. Entra rejects select_account combined with an account hint.
         authorizationUrl.searchParams.set("prompt", "select_account");
-        const knownAddress = existing?.account?.tenantId === this.#tenantId.toLowerCase()
-            ? existing.account.address
-            : null;
-        if (knownAddress)
-            authorizationUrl.searchParams.set("login_hint", knownAddress);
         return {
             kind: "authorization_url",
             flowId,
@@ -2060,6 +2077,13 @@ export class MicrosoftGraphProvider {
     }
     async poll(flowId, context) {
         const flow = this.#pending.get(flowId);
+        if (!flow && this.#lapsed.delete(flowId)) {
+            return {
+                state: "expired",
+                retryAfterSeconds: null,
+                message: "Sign-in expired. Start again.",
+            };
+        }
         if (!flow)
             throw new IntegrationProviderPublicError("Microsoft sign-in flow was not found.");
         if (this.#polling.has(flowId)) {
@@ -2098,9 +2122,16 @@ export class MicrosoftGraphProvider {
         let admitted = false;
         let tokenResponseSettled = false;
         let credentialIssued = false;
+        let credentialWriteAttempted = false;
         try {
             const commitSignal = await this.#beginCommit(context);
             admitted = true;
+            if (this.#closed ||
+                this.#disconnecting ||
+                flow.generation !== this.#generation ||
+                this.#pending.get(flowId) !== flow) {
+                throw new Error("Microsoft sign-in was superseded before its code was redeemed.");
+            }
             const { response, json } = await this.#postForm("token", {
                 client_id: this.#clientId,
                 grant_type: "authorization_code",
@@ -2146,6 +2177,7 @@ export class MicrosoftGraphProvider {
                     this.#pending.get(flowId) !== flow) {
                     throw new Error("Microsoft sign-in was superseded before credential commit.");
                 }
+                credentialWriteAttempted = true;
                 await this.#writeCredential(credential, commitSignal);
                 this.#credentialRevision += 1;
                 this.#signInExpired = false;
@@ -2167,8 +2199,12 @@ export class MicrosoftGraphProvider {
             };
         }
         catch (error) {
+            // A newer Connect replaced this flow. Whatever Microsoft answered, this poll never wrote a
+            // credential, so the store is unchanged and the replacement must stay usable.
+            const replacedBeforeWrite = this.#pending.get(flowId) !== flow && !credentialWriteAttempted;
             if (admitted &&
                 flow.generation === this.#generation &&
+                !replacedBeforeWrite &&
                 (!tokenResponseSettled || credentialIssued)) {
                 this.#uncertainCredentialState = true;
             }
@@ -2263,6 +2299,7 @@ export class MicrosoftGraphProvider {
             this.#disconnecting = true;
             this.#generation += 1;
             const closingFlows = this.#clearPendingFlows();
+            this.#lapsed.clear();
             this.#accessToken = null;
             let admitted = false;
             try {
