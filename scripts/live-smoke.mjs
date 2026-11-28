@@ -282,7 +282,7 @@ const TOKEN_ENDPOINTS = [
   (url) => url.origin === "https://oauth2.googleapis.com" && url.pathname === "/token",
   (url) =>
     url.origin === "https://login.microsoftonline.com" &&
-    /^\/[^/]+\/oauth2\/v2\.0\/(token|devicecode)$/u.test(url.pathname),
+    /^\/[^/]+\/oauth2\/v2\.0\/token$/u.test(url.pathname),
 ];
 
 const SAFE_CODE = /^[A-Za-z0-9_.:-]{1,80}$/u;

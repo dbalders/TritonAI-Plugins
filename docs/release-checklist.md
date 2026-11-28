@@ -44,7 +44,7 @@ against a real account. It runs on a maintainer's Mac with TritonAI Harness inst
 CI job and adds no CI secrets.
 
 - **Sign-in.** Run `pnpm smoke:live --sign-in` once per Mac. It runs each plugin's own sign-in
-  (a browser page for Google, a device code for Microsoft 365) with the OAuth client configuration
+  (a browser page for both Google and Microsoft 365) with the OAuth client configuration
   read from the installed Harness app, then smokes. The credential is kept in login Keychain items
   named "TritonAI Plugins Live Smoke", separate from Harness's own connections; later runs reuse it
   and save refreshed tokens there. Delete those items to sign the smoke out.

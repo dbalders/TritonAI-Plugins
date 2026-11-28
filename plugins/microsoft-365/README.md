@@ -151,6 +151,23 @@ TRITONAI_PLUGIN_CONFIGURATION_JSON={"microsoft-365":{"clientId":"11111111-1111-4
 
 Do not put deployment configuration in runtime settings, logs, or the public composition proof.
 
+## Sign-in
+
+Connect opens Microsoft's own sign-in page in the browser; there is no code to copy. The provider
+uses the OAuth authorization code flow with PKCE (S256) as a public client, with no client secret.
+For each sign-in it listens on one free port on the loopback interface (`127.0.0.1`, and `::1`
+when the system has IPv6) and asks Microsoft to redirect to `http://localhost:<port>/callback`.
+The Entra app registration must list `http://localhost/callback` as a mobile and desktop redirect
+URI; Entra ignores the port of a loopback redirect, so no per-port registration is needed.
+
+The listener accepts only a `GET` to `/callback` with the `localhost:<port>` host header from a
+loopback address, carrying this sign-in's random `state` and exactly one code or error. It answers
+with a fixed page, stops listening after that answer, and also closes when the sign-in expires (10
+minutes), is replaced by a newer Connect, or the provider disconnects or closes. The code is
+redeemed once, inside Harness commit admission, together with its PKCE verifier and the same
+redirect URI. Because the redirect lands on the computer running the provider, browser sign-in
+needs the browser and the Harness server on the same computer.
+
 ## Secret and lifecycle behavior
 
 The provider receives the Harness package-scoped Effect secret store and uses only suffix `oauth`.
@@ -162,7 +179,7 @@ call. Status shows it only when its tenant matches the configured tenant. Versio
 credentials still work; their account stays unknown until the next successful refresh stores it.
 Rolling back to an earlier plugin version (1.4.0 or earlier 1.5.0 builds) rejects a version 3
 credential: status reports that the stored connection could not be verified, and the user must
-disconnect and reconnect. Device poll redemption, refresh rotation, and disconnect
+disconnect and reconnect. Authorization-code redemption, refresh rotation, and disconnect
 removal require Harness `beginCommit()` admission and use its commit-tail signal. Any admitted
 uncertainty yields error status and zero capabilities until verified disconnect.
 

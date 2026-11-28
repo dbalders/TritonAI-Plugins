@@ -37,7 +37,12 @@ process rather than in this provider. That process has a time limit and a JavaSc
 runs as the same OS user and is not an operating-system sandbox. Unreadable results must stay non-retryable and must not suggest
 local-file, credential, or browser sign-in fallbacks.
 
-Never place real identifiers, credentials, tokens, device codes, authorization headers, tenant
+Sign-in is the authorization code flow with PKCE through a per-sign-in loopback listener. Do not
+add a client secret, an implicit or device code flow, a non-loopback redirect, or a listener that
+binds beyond `127.0.0.1` and `::1`. The listener must check the host header, loopback peer, path,
+and `state`, accept one code or error, and close once sign-in ends.
+
+Never place real identifiers, credentials, tokens, authorization codes, authorization headers, tenant
 data, or exported secret-store contents in source, tests, fixtures, errors, status, logs, skills,
 tool results, or browser state. The one exception is attribution: the connected account's own
 sign-in name and display name, read from the Microsoft-issued access token, may appear in status
