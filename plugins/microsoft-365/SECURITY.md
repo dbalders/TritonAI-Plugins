@@ -37,9 +37,19 @@ process rather than in this provider. That process has a time limit and a JavaSc
 runs as the same OS user and is not an operating-system sandbox. Unreadable results must stay non-retryable and must not suggest
 local-file, credential, or browser sign-in fallbacks.
 
-Never place real identifiers, credentials, tokens, device codes, authorization headers, tenant
+Sign-in is the authorization code flow with PKCE through a per-sign-in loopback listener. Do not
+add a client secret, an implicit or device code flow, a non-loopback redirect, or a listener that
+binds beyond `127.0.0.1` and `::1`. The listener must check the host header, loopback peer, path,
+and `state`, accept one code or error, and close once sign-in ends.
+
+Microsoft returns the authorization code in the loopback redirect's query string, as native apps
+do under RFC 8252, so it appears in that one browser address and history entry. It is single-use,
+bound to the PKCE verifier that never leaves the provider, short-lived, and redeemed immediately;
+the callback page is `no-store` and `no-referrer`. Do not log, return, or store it anywhere else.
+
+Never place real identifiers, credentials, tokens, authorization codes, authorization headers, tenant
 data, or exported secret-store contents in source, tests, fixtures, errors, status, logs, skills,
-tool results, or browser state. The one exception is attribution: the connected account's own
+tool results, or browser state beyond that redirect. The one exception is attribution: the connected account's own
 sign-in name and display name, read from the Microsoft-issued access token, may appear in status
 and mail results; object IDs, tenant IDs, and token contents may not. To keep that attribution
 across restarts, the encrypted refresh credential also stores the verified tenant ID, object ID,

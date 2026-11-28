@@ -9,7 +9,7 @@ import { MicrosoftGraphProvider } from "./MicrosoftGraphProvider.js";
 import type { IntegrationProvider, IntegrationProviderFactoryContext } from "./host-contract.js";
 export type {
   IntegrationConnectionSubmission,
-  IntegrationDeviceCodeConnectResult,
+  IntegrationAuthorizationUrlConnectResult,
   IntegrationInvocationContext,
   IntegrationLifecycleContext,
   IntegrationProvider,

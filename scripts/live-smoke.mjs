@@ -282,7 +282,7 @@ const TOKEN_ENDPOINTS = [
   (url) => url.origin === "https://oauth2.googleapis.com" && url.pathname === "/token",
   (url) =>
     url.origin === "https://login.microsoftonline.com" &&
-    /^\/[^/]+\/oauth2\/v2\.0\/(token|devicecode)$/u.test(url.pathname),
+    /^\/[^/]+\/oauth2\/v2\.0\/token$/u.test(url.pathname),
 ];
 
 const SAFE_CODE = /^[A-Za-z0-9_.:-]{1,80}$/u;
@@ -383,7 +383,13 @@ async function signIn(provider, manifest, plan) {
     console.log(`Opening the ${manifest.name} sign-in page in your browser.`);
   }
   const page = flow.verificationUriComplete ?? flow.verificationUri ?? flow.authorizationUrl;
-  if (page) spawnSync("/usr/bin/open", [page], { stdio: "ignore" });
+  if (page) {
+    const opened = spawnSync("/usr/bin/open", [page], { stdio: "ignore" });
+    if (opened.error || opened.status !== 0) {
+      // The sign-in page redirects back to a listener on this computer, so open it here.
+      console.log(`Could not open a browser. Open this page on this computer:\n${page}`);
+    }
+  }
   let wait = flow.intervalSeconds ?? 2;
   while (flow.kind !== "connected") {
     await new Promise((resolve) => setTimeout(resolve, wait * 1000));

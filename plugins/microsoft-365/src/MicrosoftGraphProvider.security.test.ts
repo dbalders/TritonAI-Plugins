@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as NodeHttp from "node:http";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import type {
@@ -22,6 +23,33 @@ const ALICE_OID = "33333333-3333-4333-8333-333333333333";
 const BOB_OID = "44444444-4444-4444-8444-444444444444";
 const accessField = ["access", "token"].join("_");
 const refreshField = ["refresh", "token"].join("_");
+
+/** Plays the browser following Microsoft's redirect back to the sign-in listener with a code. */
+function approve(flow: { readonly authorizationUrl: string }): Promise<number> {
+  const url = new URL(flow.authorizationUrl);
+  const redirect = new URL(url.searchParams.get("redirect_uri") ?? "");
+  const query = new URLSearchParams({
+    code: "fixture-authorization-code",
+    state: url.searchParams.get("state") ?? "",
+  });
+  return new Promise<number>((resolve, reject) => {
+    const request = NodeHttp.request(
+      {
+        host: "127.0.0.1",
+        port: Number(redirect.port),
+        path: `${redirect.pathname}?${query.toString()}`,
+        headers: { host: redirect.host },
+        agent: false,
+      },
+      (response) => {
+        response.resume();
+        response.on("end", () => resolve(response.statusCode ?? 0));
+      },
+    );
+    request.on("error", reject);
+    request.end();
+  });
+}
 
 function memorySecrets(): IntegrationSecretStore {
   const values = new Map<string, Uint8Array>();
@@ -79,15 +107,6 @@ function fakeGraph(
   const state: FakeGraph = { tokens, calls: [], route };
   const fetchImplementation = (async (input: RequestInfo | URL) => {
     const url = String(input);
-    if (url.endsWith("/devicecode")) {
-      return jsonResponse({
-        device_code: "fixture-device",
-        user_code: "CODE",
-        verification_uri: "https://microsoft.com/devicelogin",
-        expires_in: 900,
-        interval: 1,
-      });
-    }
     if (url.endsWith("/token")) {
       return jsonResponse({
         [accessField]: state.tokens.shift() ?? aliceToken,
@@ -106,6 +125,7 @@ async function connected(graph: FakeGraph & { readonly fetch: typeof fetch }) {
   const provider = new MicrosoftGraphProvider(memorySecrets(), CONFIGURATION, graph.fetch);
   const context = lifecycle();
   const flow = await provider.connect(["mail.read", "calendar.read"], context);
+  await approve(flow);
   await provider.poll(flow.flowId, context);
   return provider;
 }
@@ -379,6 +399,7 @@ describe("mailbox identity", () => {
     await provider.disconnect(lifecycle());
     const context = lifecycle();
     const flow = await provider.connect(["mail.read"], context);
+    await approve(flow);
     await provider.poll(flow.flowId, context);
     release();
     await expect(pending).rejects.toThrow(/revoked or became uncertain/u);
@@ -425,6 +446,7 @@ describe("connected account across restarts", () => {
     const provider = new MicrosoftGraphProvider(secrets, CONFIGURATION, graph.fetch);
     const context = lifecycle();
     const flow = await provider.connect(["mail.read"], context);
+    await approve(flow);
     await provider.poll(flow.flowId, context);
     return { provider, graph };
   }
@@ -551,7 +573,9 @@ describe("connected account across restarts", () => {
     const stale = await provider.connect(["mail.read"], lifecycle());
     await provider.disconnect(lifecycle());
     const context = lifecycle();
-    await provider.poll((await provider.connect(["mail.read"], context)).flowId, context);
+    const replacement = await provider.connect(["mail.read"], context);
+    await approve(replacement);
+    await provider.poll(replacement.flowId, context);
     await expect(provider.poll(stale.flowId, lifecycle())).rejects.toThrow();
     expect(await stored(secrets)).toMatchObject({ account: { objectId: BOB_OID } });
     await expect(

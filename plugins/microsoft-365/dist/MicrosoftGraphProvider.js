@@ -1,6 +1,8 @@
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as NodeCrypto from "node:crypto";
+import * as NodeHttp from "node:http";
 import { IntegrationProviderPublicError, } from "./host-contract.js";
 import { classifyAttachment, MAX_ATTACHMENT_READ_BYTES, readAttachmentContent, ATTACHMENT_FALLBACK_BOUNDARY, } from "./attachmentContent.js";
 /** Package-local suffix; the Harness adds the collision-free package namespace. */
@@ -9,12 +11,15 @@ export const MICROSOFT_GRAPH_PROVIDER_ID = "microsoft-graph";
 const GRAPH_ORIGIN = "https://graph.microsoft.com";
 const GRAPH_API_ROOT = `${GRAPH_ORIGIN}/v1.0`;
 const IDENTITY_ORIGIN = "https://login.microsoftonline.com";
-const VERIFICATION_HOSTS = new Set([
-    "login.microsoft.com",
-    "login.microsoftonline.com",
-    "microsoft.com",
-    "www.microsoft.com",
-]);
+// The Entra app registers http://localhost/callback as a desktop redirect. Entra ignores the port
+// of a loopback redirect, so each sign-in can listen on its own free port.
+const REDIRECT_HOST = "localhost";
+const CALLBACK_PATH = "/callback";
+const FLOW_LIFETIME_MS = 10 * 60_000;
+const FLOW_CALLBACK_CLAIM_MS = 60_000;
+const FLOW_POLL_SECONDS = 2;
+const LISTENER_BIND_ATTEMPTS = 5;
+const MAX_LAPSED_FLOWS = 8;
 const OUTLOOK_WEB_HOSTS = new Set(["outlook.office.com", "outlook.office365.com"]);
 const TEAMS_WEB_HOSTS = new Set(["teams.cloud.microsoft", "teams.microsoft.com"]);
 // OneDrive for Business web and pre-authenticated download URLs live on the tenant's own
@@ -781,24 +786,48 @@ function isoTimestamp(value) {
     }
     return new Date(milliseconds).toISOString();
 }
-function safeVerificationUrl(value) {
-    const raw = boundedString(value, 2_048);
-    let url;
-    try {
-        url = new URL(raw);
-    }
-    catch {
-        throw new Error("Microsoft returned an invalid verification address.");
-    }
-    if (url.protocol !== "https:" ||
-        url.port !== "" ||
-        url.username !== "" ||
-        url.password !== "" ||
-        !VERIFICATION_HOSTS.has(url.hostname)) {
-        throw new Error("Microsoft returned an invalid verification address.");
-    }
-    return url.toString();
+function randomBase64Url(bytes) {
+    return NodeCrypto.randomBytes(bytes).toString("base64url");
 }
+function timingSafeTextEqual(left, right) {
+    const leftBytes = Buffer.from(left);
+    const rightBytes = Buffer.from(right);
+    return (leftBytes.byteLength === rightBytes.byteLength &&
+        NodeCrypto.timingSafeEqual(leftBytes, rightBytes));
+}
+function listen(server, host, port) {
+    return new Promise((resolve, reject) => {
+        const onError = (error) => {
+            server.off("listening", onListening);
+            reject(error);
+        };
+        const onListening = () => {
+            server.off("error", onError);
+            resolve();
+        };
+        server.once("error", onError);
+        server.once("listening", onListening);
+        server.listen({ host, port, exclusive: true });
+    });
+}
+function closeServer(server) {
+    return new Promise((resolve) => {
+        if (!server.listening) {
+            resolve();
+            return;
+        }
+        server.close(() => resolve());
+        server.closeIdleConnections();
+    });
+}
+function errorCode(error) {
+    return error instanceof Error && "code" in error && typeof error.code === "string"
+        ? error.code
+        : null;
+}
+const LOOPBACK_REMOTES = new Set(["127.0.0.1", "::ffff:127.0.0.1", "::1"]);
+// The parameters Microsoft's authorization response carries. Others are ignored, never trusted.
+const CALLBACK_SINGLE_PARAMETERS = ["state", "code", "error"];
 function parseCredential(bytes) {
     let parsed;
     try {
@@ -1566,6 +1595,8 @@ export class MicrosoftGraphProvider {
     #fetch;
     #requestTimeoutMs;
     #pending = new Map();
+    /** Flows a timer ended, so their next poll can still say the sign-in expired. Bounded. */
+    #lapsed = new Set();
     #polling = new Set();
     #requestControllers = new Set();
     #accessToken = null;
@@ -1657,6 +1688,198 @@ export class MicrosoftGraphProvider {
         }
         return context.beginCommit();
     }
+    /** A flow lapses at its deadline, or a minute after Microsoft returned its code unclaimed. */
+    #flowExpired(flow, now = Date.now()) {
+        return flow.callback?.kind === "code"
+            ? flow.callbackExpiresAt !== null && flow.callbackExpiresAt <= now
+            : flow.expiresAt <= now;
+    }
+    #closeFlowListener(flow, dropConnections) {
+        if (dropConnections) {
+            clearTimeout(flow.timer);
+            for (const server of flow.servers)
+                server.closeAllConnections();
+        }
+        flow.closePromise ??= Promise.all(flow.servers.map(closeServer)).then(() => undefined);
+        return flow.closePromise;
+    }
+    /** Ends a flow from a timer, keeping only its ID so the next poll reports expiry. */
+    #lapse(flow) {
+        if (this.#pending.get(flow.flowId) !== flow || this.#polling.has(flow.flowId))
+            return;
+        this.#pending.delete(flow.flowId);
+        this.#lapsed.add(flow.flowId);
+        for (const flowId of this.#lapsed) {
+            if (this.#lapsed.size <= MAX_LAPSED_FLOWS)
+                break;
+            this.#lapsed.delete(flowId);
+        }
+        void this.#closeFlowListener(flow, true);
+    }
+    async #removeFlow(flowId) {
+        const flow = this.#pending.get(flowId);
+        if (!flow)
+            return;
+        this.#pending.delete(flowId);
+        await this.#closeFlowListener(flow, true);
+    }
+    async #clearPendingFlows() {
+        const flows = [...this.#pending.values()];
+        this.#pending.clear();
+        await Promise.all(flows.map((flow) => this.#closeFlowListener(flow, true)));
+    }
+    #writeCallbackPage(response, status, message) {
+        const body = `<!doctype html><html><head><meta charset="utf-8"><title>TritonAI Harness</title></head><body><main><h1>${message}</h1><p>You can close this window and return to TritonAI Harness.</p></main></body></html>`;
+        response.writeHead(status, {
+            "cache-control": "no-store",
+            "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+            "content-type": "text/html; charset=utf-8",
+            "cross-origin-opener-policy": "same-origin",
+            "referrer-policy": "no-referrer",
+            "x-content-type-options": "nosniff",
+            connection: "close",
+            "content-length": Buffer.byteLength(body),
+        });
+        response.end(body);
+    }
+    #handleCallback(flow, request, response) {
+        const invalid = () => this.#writeCallbackPage(response, 400, "This sign-in callback is not valid.");
+        const expectedHost = `${REDIRECT_HOST}:${flow.port}`;
+        if (request.method !== "GET" ||
+            request.headers.host !== expectedHost ||
+            !LOOPBACK_REMOTES.has(request.socket.remoteAddress ?? "") ||
+            flow.expiresAt <= Date.now() ||
+            flow.generation !== this.#generation ||
+            this.#closed ||
+            this.#disconnecting ||
+            this.#pending.get(flow.flowId) !== flow) {
+            invalid();
+            return;
+        }
+        let url;
+        try {
+            url = new URL(request.url ?? "", `http://${expectedHost}`);
+        }
+        catch {
+            invalid();
+            return;
+        }
+        if (url.pathname !== CALLBACK_PATH ||
+            CALLBACK_SINGLE_PARAMETERS.some((key) => url.searchParams.getAll(key).length > 1)) {
+            invalid();
+            return;
+        }
+        const state = url.searchParams.get("state") ?? "";
+        if (flow.consumed || !timingSafeTextEqual(state, flow.state)) {
+            invalid();
+            return;
+        }
+        const code = url.searchParams.get("code");
+        const oauthError = url.searchParams.get("error");
+        if ((code === null) === (oauthError === null)) {
+            invalid();
+            return;
+        }
+        if (code !== null) {
+            if (code.length === 0 || code.length > MAX_TOKEN_CHARS) {
+                invalid();
+                return;
+            }
+            flow.consumed = true;
+            flow.callback = { kind: "code", code };
+            flow.callbackExpiresAt = Date.now() + FLOW_CALLBACK_CLAIM_MS;
+            clearTimeout(flow.timer);
+            flow.timer = setTimeout(() => this.#lapse(flow), FLOW_CALLBACK_CLAIM_MS);
+            flow.timer.unref?.();
+            this.#writeCallbackPage(response, 200, "Microsoft 365 sign-in received.");
+        }
+        else {
+            flow.consumed = true;
+            flow.callback = {
+                kind: "error",
+                error: oauthError && oauthError.length <= 256 ? oauthError : "authorization_failed",
+            };
+            this.#writeCallbackPage(response, 200, "Microsoft 365 sign-in was not completed.");
+        }
+        response.once("finish", () => {
+            void this.#closeFlowListener(flow, false);
+        });
+    }
+    /**
+     * Listens for Microsoft's redirect on one free loopback port. `localhost` can resolve to either
+     * address family, so the same port is held on IPv6 too when the system has it; otherwise another
+     * process holding that IPv6 port could receive the redirect and the sign-in would never finish.
+     */
+    async #startFlowListener(input, signal) {
+        let flow = null;
+        const handler = (request, response) => {
+            if (!flow) {
+                this.#writeCallbackPage(response, 503, "This sign-in callback is not ready.");
+                return;
+            }
+            this.#handleCallback(flow, request, response);
+        };
+        const createServer = () => {
+            const server = NodeHttp.createServer(handler);
+            server.maxHeadersCount = 32;
+            server.headersTimeout = 5_000;
+            server.requestTimeout = 5_000;
+            server.keepAliveTimeout = 1;
+            return server;
+        };
+        let servers = null;
+        let port = 0;
+        for (let attempt = 0; attempt < LISTENER_BIND_ATTEMPTS && servers === null; attempt += 1) {
+            const ipv4 = createServer();
+            await listen(ipv4, "127.0.0.1", 0);
+            const address = ipv4.address();
+            if (!address || typeof address === "string") {
+                await closeServer(ipv4);
+                throw new Error("Microsoft loopback listener did not bind safely.");
+            }
+            port = address.port;
+            const ipv6 = createServer();
+            try {
+                await listen(ipv6, "::1", port);
+                servers = [ipv4, ipv6];
+            }
+            catch (error) {
+                const code = errorCode(error);
+                if (code === "EADDRNOTAVAIL" || code === "EAFNOSUPPORT") {
+                    // No IPv6 loopback on this system, so `localhost` can only reach the IPv4 listener.
+                    servers = [ipv4];
+                }
+                else {
+                    // Something else may hold this port on IPv6 (EADDRINUSE, or EACCES for an exclusive
+                    // bind on Windows) and would receive the redirect. Try another port.
+                    await closeServer(ipv4);
+                }
+            }
+        }
+        if (servers === null)
+            throw new Error("Microsoft loopback listener could not find a port.");
+        const timer = setTimeout(() => {
+            if (flow)
+                this.#lapse(flow);
+        }, Math.max(1, input.expiresAt - Date.now()));
+        timer.unref?.();
+        flow = {
+            ...input,
+            port,
+            servers,
+            timer,
+            redirectUri: `http://${REDIRECT_HOST}:${port}${CALLBACK_PATH}`,
+            callbackExpiresAt: null,
+            callback: null,
+            consumed: false,
+            closePromise: null,
+        };
+        if (signal?.aborted || this.#closed || this.#disconnecting) {
+            await this.#closeFlowListener(flow, true);
+            throw new Error("Microsoft sign-in was cancelled.");
+        }
+        return flow;
+    }
     async status(context) {
         if (this.#uncertainCredentialState) {
             return {
@@ -1713,9 +1936,19 @@ export class MicrosoftGraphProvider {
                 };
             }
             const now = Date.now();
-            for (const [flowId, flow] of this.#pending) {
-                if (flow.expiresAt <= now && !this.#polling.has(flowId))
-                    this.#pending.delete(flowId);
+            const expired = [...this.#pending.values()].filter((flow) => this.#flowExpired(flow, now) && !this.#polling.has(flow.flowId));
+            await Promise.all(expired.map((flow) => this.#removeFlow(flow.flowId)));
+            if (this.#closed ||
+                this.#disconnecting ||
+                this.#uncertainCredentialState ||
+                generation !== this.#generation ||
+                credentialRevision !== this.#credentialRevision) {
+                return {
+                    state: "error",
+                    accountLabel: null,
+                    grantedCapabilities: [],
+                    message: "Microsoft connection state changed while status was being checked.",
+                };
             }
             if (!credential) {
                 return {
@@ -1757,7 +1990,7 @@ export class MicrosoftGraphProvider {
     }
     async connect(capabilities, context, submission) {
         if (submission !== undefined)
-            throw new Error("Microsoft device sign-in rejects submissions.");
+            throw new Error("Microsoft browser sign-in rejects submissions.");
         if (this.#closed || this.#disconnecting)
             throw new Error("Microsoft 365 is unavailable.");
         if (this.#uncertainCredentialState)
@@ -1776,6 +2009,10 @@ export class MicrosoftGraphProvider {
         if (credentialRevisionBeforeRead !== this.#credentialRevision) {
             throw new Error("Microsoft credential changed while sign-in was starting.");
         }
+        // A newer connect owns the pending sign-in; this one must not clear it.
+        if (generation !== this.#generation || connectAttempt !== this.#connectAttempt) {
+            throw new Error("Microsoft sign-in was superseded while starting.");
+        }
         const credentialRevision = this.#credentialRevision;
         const requestedCapabilities = [
             ...new Set([
@@ -1786,103 +2023,133 @@ export class MicrosoftGraphProvider {
         const requestedScopes = [
             ...new Set(requestedCapabilities.map((capability) => CAPABILITY_SCOPES[capability])),
         ].toSorted();
-        const { response, json } = await this.#postForm("devicecode", { client_id: this.#clientId, scope: [OFFLINE_SCOPE, ...requestedScopes].join(" ") }, context?.signal);
-        if (!response.ok) {
-            throw new IntegrationProviderPublicError("Microsoft sign-in could not start. Try again later.");
-        }
-        const deviceCode = boundedString(json.device_code, MAX_TOKEN_CHARS);
-        const userCode = boundedString(json.user_code, 128);
-        const verificationUri = safeVerificationUrl(json.verification_uri);
-        const verificationUriComplete = json.verification_uri_complete === undefined
-            ? null
-            : safeVerificationUrl(json.verification_uri_complete);
-        const intervalSeconds = boundedInteger(json.interval, 1, 60, 5);
-        const expiresInSeconds = boundedInteger(json.expires_in, 60, 1_800);
+        const flowId = NodeCrypto.randomUUID();
+        const state = randomBase64Url(32);
+        const codeVerifier = randomBase64Url(64);
+        const codeChallenge = NodeCrypto.createHash("sha256")
+            .update(codeVerifier, "ascii")
+            .digest("base64url");
+        const expiresAt = Date.now() + FLOW_LIFETIME_MS;
+        const flow = await this.#startFlowListener({
+            flowId,
+            state,
+            codeVerifier,
+            requestedScopes,
+            requestedCapabilities,
+            expiresAt,
+            generation,
+        }, context?.signal);
         if (this.#closed ||
             this.#disconnecting ||
             this.#uncertainCredentialState ||
             generation !== this.#generation ||
             connectAttempt !== this.#connectAttempt ||
             credentialRevision !== this.#credentialRevision) {
+            await this.#closeFlowListener(flow, true);
             throw new Error("Microsoft sign-in was superseded while starting.");
         }
+        // Replace earlier sign-ins only now that this one is listening, and with no await between the
+        // checks above and the swap, so close or disconnect cannot run in between.
+        const replaced = [...this.#pending.values()];
         this.#pending.clear();
-        const flowId = crypto.randomUUID();
-        const expiresAt = Date.now() + expiresInSeconds * 1_000;
-        this.#pending.set(flowId, {
-            deviceCode,
-            requestedScopes,
-            requestedCapabilities,
-            expiresAt,
-            intervalSeconds,
-            generation,
-        });
+        this.#pending.set(flowId, flow);
+        for (const old of replaced)
+            void this.#closeFlowListener(old, true);
+        const authorizationUrl = new URL(`${this.#loginRoot}/authorize`);
+        authorizationUrl.searchParams.set("client_id", this.#clientId);
+        authorizationUrl.searchParams.set("response_type", "code");
+        authorizationUrl.searchParams.set("response_mode", "query");
+        authorizationUrl.searchParams.set("redirect_uri", flow.redirectUri);
+        authorizationUrl.searchParams.set("scope", [OFFLINE_SCOPE, ...requestedScopes].join(" "));
+        authorizationUrl.searchParams.set("state", state);
+        authorizationUrl.searchParams.set("code_challenge", codeChallenge);
+        authorizationUrl.searchParams.set("code_challenge_method", "S256");
+        // Always show the account picker. Entra rejects select_account combined with an account hint.
+        authorizationUrl.searchParams.set("prompt", "select_account");
         return {
-            kind: "device_code",
+            kind: "authorization_url",
             flowId,
-            verificationUri,
-            verificationUriComplete,
-            userCode,
-            message: `Open ${verificationUri} and enter the displayed code.`,
+            authorizationUrl: authorizationUrl.toString(),
+            message: "Continue in your browser and sign in with your Microsoft 365 account.",
             expiresAt: new Date(expiresAt).toISOString(),
-            intervalSeconds,
+            intervalSeconds: FLOW_POLL_SECONDS,
         };
     }
     async poll(flowId, context) {
         const flow = this.#pending.get(flowId);
-        if (!flow)
-            throw new IntegrationProviderPublicError("Microsoft sign-in flow was not found.");
-        if (this.#polling.has(flowId)) {
-            throw new IntegrationProviderPublicError("Microsoft sign-in is already being checked.");
-        }
-        if (flow.expiresAt <= Date.now()) {
-            this.#pending.delete(flowId);
+        if (!flow && this.#lapsed.delete(flowId)) {
             return {
                 state: "expired",
                 retryAfterSeconds: null,
                 message: "Sign-in expired. Start again.",
             };
         }
+        if (!flow)
+            throw new IntegrationProviderPublicError("Microsoft sign-in flow was not found.");
+        if (this.#polling.has(flowId)) {
+            throw new IntegrationProviderPublicError("Microsoft sign-in is already being checked.");
+        }
+        if (this.#flowExpired(flow)) {
+            await this.#removeFlow(flowId);
+            return {
+                state: "expired",
+                retryAfterSeconds: null,
+                message: "Sign-in expired. Start again.",
+            };
+        }
+        if (flow.callback === null) {
+            return {
+                state: "pending",
+                retryAfterSeconds: FLOW_POLL_SECONDS,
+                message: "Waiting for Microsoft sign-in.",
+            };
+        }
+        if (flow.callback.kind === "error") {
+            const cancelled = flow.callback.error === "access_denied";
+            await this.#removeFlow(flowId);
+            return {
+                state: "failed",
+                retryAfterSeconds: null,
+                message: cancelled
+                    ? "Microsoft sign-in was cancelled."
+                    : "Microsoft sign-in did not complete. Start again.",
+            };
+        }
         if (this.#uncertainCredentialState)
             throw new Error("Microsoft credential state is uncertain.");
+        const code = flow.callback.code;
         this.#polling.add(flowId);
         let admitted = false;
         let tokenResponseSettled = false;
         let credentialIssued = false;
+        let credentialWriteAttempted = false;
         try {
             const commitSignal = await this.#beginCommit(context);
             admitted = true;
+            if (this.#closed ||
+                this.#disconnecting ||
+                flow.generation !== this.#generation ||
+                this.#pending.get(flowId) !== flow) {
+                throw new Error("Microsoft sign-in was superseded before its code was redeemed.");
+            }
             const { response, json } = await this.#postForm("token", {
                 client_id: this.#clientId,
-                grant_type: "urn:ietf:params:oauth:grant-type:device_code",
-                device_code: flow.deviceCode,
+                grant_type: "authorization_code",
+                code,
+                redirect_uri: flow.redirectUri,
+                code_verifier: flow.codeVerifier,
+                scope: [OFFLINE_SCOPE, ...flow.requestedScopes].join(" "),
             }, commitSignal);
             tokenResponseSettled = true;
             credentialIssued = response.ok;
             if (this.#closed ||
                 this.#disconnecting ||
                 flow.generation !== this.#generation ||
-                !this.#pending.has(flowId)) {
+                this.#pending.get(flowId) !== flow) {
                 throw new Error("Microsoft sign-in was superseded.");
             }
             if (!response.ok) {
-                if (json.error === "authorization_pending") {
-                    return {
-                        state: "pending",
-                        retryAfterSeconds: flow.intervalSeconds,
-                        message: "Waiting for Microsoft sign-in.",
-                    };
-                }
-                if (json.error === "slow_down") {
-                    const retryAfterSeconds = Math.min(60, flow.intervalSeconds + 5);
-                    this.#pending.set(flowId, { ...flow, intervalSeconds: retryAfterSeconds });
-                    return {
-                        state: "pending",
-                        retryAfterSeconds,
-                        message: "Microsoft asked the client to poll more slowly.",
-                    };
-                }
-                this.#pending.delete(flowId);
+                await this.#removeFlow(flowId);
                 return {
                     state: "failed",
                     retryAfterSeconds: null,
@@ -1907,15 +2174,15 @@ export class MicrosoftGraphProvider {
                     this.#disconnecting ||
                     this.#uncertainCredentialState ||
                     flow.generation !== this.#generation ||
-                    !this.#pending.has(flowId)) {
+                    this.#pending.get(flowId) !== flow) {
                     throw new Error("Microsoft sign-in was superseded before credential commit.");
                 }
+                credentialWriteAttempted = true;
                 await this.#writeCredential(credential, commitSignal);
                 this.#credentialRevision += 1;
                 this.#signInExpired = false;
                 this.#credentialSaveFailed = false;
                 this.#generation += 1;
-                this.#pending.clear();
                 this.#accessToken = {
                     value: accessToken,
                     expiresAt: Date.now() + expiresInSeconds * 1_000,
@@ -1924,7 +2191,7 @@ export class MicrosoftGraphProvider {
                     account,
                 };
             });
-            this.#pending.delete(flowId);
+            await this.#clearPendingFlows();
             return {
                 state: "connected",
                 retryAfterSeconds: null,
@@ -1932,8 +2199,12 @@ export class MicrosoftGraphProvider {
             };
         }
         catch (error) {
+            // A newer Connect replaced this flow. Whatever Microsoft answered, this poll never wrote a
+            // credential, so the store is unchanged and the replacement must stay usable.
+            const replacedBeforeWrite = this.#pending.get(flowId) !== flow && !credentialWriteAttempted;
             if (admitted &&
                 flow.generation === this.#generation &&
+                !replacedBeforeWrite &&
                 (!tokenResponseSettled || credentialIssued)) {
                 this.#uncertainCredentialState = true;
             }
@@ -1941,6 +2212,9 @@ export class MicrosoftGraphProvider {
         }
         finally {
             this.#polling.delete(flowId);
+            if (this.#pending.get(flowId) === flow && this.#flowExpired(flow)) {
+                void this.#removeFlow(flowId);
+            }
         }
     }
     prepare(context) {
@@ -2024,7 +2298,8 @@ export class MicrosoftGraphProvider {
         return this.#serializeCredential(async () => {
             this.#disconnecting = true;
             this.#generation += 1;
-            this.#pending.clear();
+            const closingFlows = this.#clearPendingFlows();
+            this.#lapsed.clear();
             this.#accessToken = null;
             let admitted = false;
             try {
@@ -2044,6 +2319,7 @@ export class MicrosoftGraphProvider {
                 throw error;
             }
             finally {
+                await closingFlows;
                 this.#disconnecting = false;
             }
         });
@@ -2775,10 +3051,10 @@ export class MicrosoftGraphProvider {
             return;
         this.#closed = true;
         this.#generation += 1;
-        this.#pending.clear();
+        const closingFlows = this.#clearPendingFlows();
         this.#accessToken = null;
         for (const controller of this.#requestControllers)
             controller.abort();
-        await this.#credentialMutation;
+        await Promise.all([closingFlows, this.#credentialMutation]);
     }
 }

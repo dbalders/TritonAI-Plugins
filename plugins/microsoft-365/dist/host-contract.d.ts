@@ -42,12 +42,10 @@ export interface IntegrationConnectionSubmission {
     readonly flowId: string;
     readonly value: string;
 }
-export interface IntegrationDeviceCodeConnectResult {
-    readonly kind: "device_code";
+export interface IntegrationAuthorizationUrlConnectResult {
+    readonly kind: "authorization_url";
     readonly flowId: string;
-    readonly verificationUri: string;
-    readonly verificationUriComplete: string | null;
-    readonly userCode: string;
+    readonly authorizationUrl: string;
     readonly message: string;
     readonly expiresAt: string;
     readonly intervalSeconds: number;
@@ -89,7 +87,7 @@ export interface IntegrationProvider {
     readonly tools: ReadonlyArray<IntegrationProviderTool>;
     status(context?: IntegrationInvocationContext): Promise<IntegrationProviderStatus>;
     prepare?(context: IntegrationLifecycleContext): Promise<void>;
-    connect?(capabilities: ReadonlyArray<string>, context?: IntegrationLifecycleContext, submission?: IntegrationConnectionSubmission): Promise<IntegrationDeviceCodeConnectResult>;
+    connect?(capabilities: ReadonlyArray<string>, context?: IntegrationLifecycleContext, submission?: IntegrationConnectionSubmission): Promise<IntegrationAuthorizationUrlConnectResult>;
     poll?(flowId: string, context?: IntegrationLifecycleContext): Promise<IntegrationProviderPollResult>;
     disconnect?(context?: IntegrationLifecycleContext): Promise<void>;
     invoke(toolName: string, input: unknown, context?: IntegrationInvocationContext): Promise<unknown>;

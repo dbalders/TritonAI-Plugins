@@ -50,12 +50,10 @@ export interface IntegrationConnectionSubmission {
   readonly value: string;
 }
 
-export interface IntegrationDeviceCodeConnectResult {
-  readonly kind: "device_code";
+export interface IntegrationAuthorizationUrlConnectResult {
+  readonly kind: "authorization_url";
   readonly flowId: string;
-  readonly verificationUri: string;
-  readonly verificationUriComplete: string | null;
-  readonly userCode: string;
+  readonly authorizationUrl: string;
   readonly message: string;
   readonly expiresAt: string;
   readonly intervalSeconds: number;
@@ -109,7 +107,7 @@ export interface IntegrationProvider {
     capabilities: ReadonlyArray<string>,
     context?: IntegrationLifecycleContext,
     submission?: IntegrationConnectionSubmission,
-  ): Promise<IntegrationDeviceCodeConnectResult>;
+  ): Promise<IntegrationAuthorizationUrlConnectResult>;
   poll?(
     flowId: string,
     context?: IntegrationLifecycleContext,

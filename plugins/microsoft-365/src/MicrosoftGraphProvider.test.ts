@@ -1,6 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as NodeHttp from "node:http";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import type {
@@ -135,15 +136,74 @@ function tokenBody(scopes: string, suffix = "one"): Record<string, unknown> {
   };
 }
 
-function deviceBody(suffix = "one"): Record<string, unknown> {
+interface CallbackReply {
+  readonly status: number;
+  readonly body: string;
+  readonly headers: NodeHttp.IncomingHttpHeaders;
+}
+
+/** Sends a raw request to the sign-in listener, the way the browser follows Microsoft's redirect. */
+function callback(
+  redirectUri: string,
+  query: Readonly<Record<string, string>> | string,
+  options: { readonly host?: string; readonly method?: string; readonly address?: string } = {},
+): Promise<CallbackReply> {
+  const redirect = new URL(redirectUri);
+  const search = typeof query === "string" ? query : `?${new URLSearchParams(query).toString()}`;
+  return new Promise<CallbackReply>((resolve, reject) => {
+    const request = NodeHttp.request(
+      {
+        host: options.address ?? "127.0.0.1",
+        port: Number(redirect.port),
+        path: `${redirect.pathname}${search}`,
+        method: options.method ?? "GET",
+        headers: { host: options.host ?? redirect.host },
+        agent: false,
+      },
+      (response) => {
+        const chunks: Buffer[] = [];
+        response.on("data", (chunk: Buffer) => chunks.push(chunk));
+        response.on("end", () =>
+          resolve({
+            status: response.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString("utf8"),
+            headers: response.headers,
+          }),
+        );
+      },
+    );
+    request.on("error", reject);
+    request.end();
+  });
+}
+
+/** Whether this host can listen on the IPv6 loopback at all, decided apart from the provider. */
+function hasIpv6Loopback(): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const server = NodeHttp.createServer();
+    server.once("error", () => resolve(false));
+    server.listen({ host: "::1", port: 0 }, () => server.close(() => resolve(true)));
+  });
+}
+
+function flowParameters(flow: { readonly authorizationUrl: string }) {
+  const url = new URL(flow.authorizationUrl);
   return {
-    device_code: value(`device-${suffix}`),
-    user_code: `CODE-${suffix}`,
-    verification_uri: "https://microsoft.com/devicelogin",
-    verification_uri_complete: "https://microsoft.com/devicelogin?otc=CODE",
-    expires_in: 900,
-    interval: 1,
+    url,
+    redirectUri: url.searchParams.get("redirect_uri") ?? "",
+    state: url.searchParams.get("state") ?? "",
   };
+}
+
+/** Completes Microsoft's side of sign-in: the browser lands on the loopback redirect with a code. */
+async function approve(
+  flow: { readonly authorizationUrl: string },
+  code = value("authorization-code"),
+): Promise<CallbackReply> {
+  const { redirectUri, state } = flowParameters(flow);
+  const reply = await callback(redirectUri, { code, state, session_state: "fixture-session" });
+  expect(reply.status).toBe(200);
+  return reply;
 }
 
 function storedCredential(scopes: ReadonlyArray<string> = ["Mail.Read"]) {
@@ -176,6 +236,7 @@ async function authorize(
   context = lifecycle(),
 ) {
   const flow = await graph.connect(capabilities, context);
+  await approve(flow);
   await graph.poll(flow.flowId, context);
   return flow;
 }
@@ -283,14 +344,9 @@ describe("MicrosoftGraphProvider contract", () => {
 
   it("maps every selected capability to only its fixed delegated scope", async () => {
     const secrets = memorySecrets();
-    const calls: Array<{ readonly url: string; readonly init?: RequestInit }> = [];
-    const fetchImplementation = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      calls.push({ url: String(input), init });
-      return jsonResponse(deviceBody());
-    }) as typeof fetch;
-    const graph = provider(secrets.service, fetchImplementation);
+    const graph = provider(secrets.service, vi.fn() as unknown as typeof fetch);
 
-    await graph.connect(
+    const flow = await graph.connect(
       [
         "mail.read",
         "mail.draft.create",
@@ -304,8 +360,8 @@ describe("MicrosoftGraphProvider contract", () => {
       ],
       lifecycle(),
     );
-    const body = String(calls[0]?.init?.body);
-    for (const scope of [
+    const scope = flowParameters(flow).url.searchParams.get("scope") ?? "";
+    for (const expected of [
       "Mail.Read",
       "Mail.ReadWrite",
       "Calendars.Read",
@@ -315,39 +371,274 @@ describe("MicrosoftGraphProvider contract", () => {
       "Files.Read",
       "Files.ReadWrite",
     ]) {
-      expect(body).toContain(scope);
+      expect(scope.split(" ")).toContain(expected);
     }
-    expect(body).not.toContain("Mail.Send");
-    expect(body).not.toContain("ChatMessage.Send");
-    expect(body).not.toContain("Files.ReadWrite.All");
-    expect(body).not.toContain("Sites.");
-    expect(body).not.toContain(".default");
+    expect(scope).not.toContain("Mail.Send");
+    expect(scope).not.toContain("ChatMessage.Send");
+    expect(scope).not.toContain("Files.ReadWrite.All");
+    expect(scope).not.toContain("Sites.");
+    expect(scope).not.toContain(".default");
+    await graph.close();
   });
 
-  it("requests only explicit incremental read scopes from the fixed tenant host", async () => {
+  it("starts a browser sign-in at the fixed tenant with PKCE and a loopback redirect, without a device code", async () => {
+    const secrets = memorySecrets();
+    const fetchImplementation = vi.fn();
+    const graph = provider(secrets.service, fetchImplementation as unknown as typeof fetch);
+
+    const result = await graph.connect(["mail.read"], lifecycle());
+    expect(result).toMatchObject({
+      kind: "authorization_url",
+      flowId: expect.any(String),
+      intervalSeconds: 2,
+    });
+    expect(result).not.toHaveProperty("userCode");
+    expect(fetchImplementation).not.toHaveBeenCalled();
+    const { url, redirectUri, state } = flowParameters(result);
+    expect(`${url.origin}${url.pathname}`).toBe(
+      `https://login.microsoftonline.com/${TEST_CONFIGURATION.tenantId}/oauth2/v2.0/authorize`,
+    );
+    expect(Object.fromEntries(url.searchParams)).toMatchObject({
+      client_id: TEST_CONFIGURATION.clientId,
+      response_type: "code",
+      response_mode: "query",
+      scope: "offline_access Mail.Read",
+      code_challenge_method: "S256",
+      prompt: "select_account",
+    });
+    expect(url.searchParams.get("code_challenge")).toMatch(/^[A-Za-z0-9_-]{43}$/u);
+    expect(state).toMatch(/^[A-Za-z0-9_-]{43}$/u);
+    expect(redirectUri).toMatch(/^http:\/\/localhost:\d+\/callback$/u);
+    expect(url.searchParams.has("client_secret")).toBe(false);
+    expect(url.searchParams.has("login_hint")).toBe(false);
+    expect(Date.parse(result.expiresAt) - Date.now()).toBeGreaterThan(9 * 60_000);
+    await expect(graph.status()).resolves.toMatchObject({ state: "connecting" });
+    await graph.close();
+  });
+
+  it("waits without calling Microsoft until the browser returns from sign-in", async () => {
+    const secrets = memorySecrets();
+    const fetchImplementation = vi.fn();
+    const graph = provider(secrets.service, fetchImplementation as unknown as typeof fetch);
+    const context = lifecycle();
+
+    const flow = await graph.connect(["mail.read"], context);
+    await expect(graph.poll(flow.flowId, context)).resolves.toEqual({
+      state: "pending",
+      retryAfterSeconds: 2,
+      message: "Waiting for Microsoft sign-in.",
+    });
+    expect(fetchImplementation).not.toHaveBeenCalled();
+    expect(context.beginCommit).not.toHaveBeenCalled();
+    await graph.close();
+  });
+
+  it("redeems the returned code once, with its PKCE verifier and the same redirect", async () => {
     const secrets = memorySecrets();
     const calls: Array<{ readonly url: string; readonly init?: RequestInit }> = [];
     const fetchImplementation = (async (input: RequestInfo | URL, init?: RequestInit) => {
       calls.push({ url: String(input), init });
-      return jsonResponse(deviceBody());
+      return jsonResponse(tokenBody("offline_access Mail.Read"));
     }) as typeof fetch;
     const graph = provider(secrets.service, fetchImplementation);
+    const context = lifecycle();
 
-    const result = await graph.connect(["mail.read"], lifecycle());
-    const body = String(calls[0]?.init?.body);
-    expect(result).toMatchObject({
-      kind: "device_code",
-      verificationUriComplete: expect.any(String),
-    });
+    const flow = await graph.connect(["mail.read"], context);
+    const { url, redirectUri, state } = flowParameters(flow);
+    const page = await approve(flow, value("code-once"));
+    expect(page.body).toContain("Microsoft 365 sign-in received.");
+    expect(page.headers["cache-control"]).toBe("no-store");
+    expect(page.headers["content-security-policy"]).toContain("default-src 'none'");
+    await expect(graph.poll(flow.flowId, context)).resolves.toMatchObject({ state: "connected" });
+
+    expect(calls).toHaveLength(1);
     expect(calls[0]?.url).toBe(
-      `https://login.microsoftonline.com/${TEST_CONFIGURATION.tenantId}/oauth2/v2.0/devicecode`,
+      `https://login.microsoftonline.com/${TEST_CONFIGURATION.tenantId}/oauth2/v2.0/token`,
     );
     expect(calls[0]?.init?.redirect).toBe("error");
-    expect(body).toContain("offline_access");
-    expect(body).toContain("Mail.Read");
-    expect(body).not.toContain("Calendars.Read");
-    expect(body).not.toContain(".default");
-    expect(body).not.toContain("client_secret");
+    const form = new URLSearchParams(String(calls[0]?.init?.body));
+    expect(Object.fromEntries(form)).toMatchObject({
+      client_id: TEST_CONFIGURATION.clientId,
+      grant_type: "authorization_code",
+      code: value("code-once"),
+      redirect_uri: redirectUri,
+      scope: "offline_access Mail.Read",
+    });
+    expect(form.has("client_secret")).toBe(false);
+    expect(form.has("device_code")).toBe(false);
+    const verifier = form.get("code_verifier") ?? "";
+    expect(verifier).toMatch(/^[A-Za-z0-9_-]{86}$/u);
+    const challenge = (await import("node:crypto"))
+      .createHash("sha256")
+      .update(verifier, "ascii")
+      .digest("base64url");
+    expect(challenge).toBe(url.searchParams.get("code_challenge"));
+    // The listener closes once sign-in finishes, so the code cannot be delivered again.
+    await expect(callback(redirectUri, { code: value("code-replay"), state })).rejects.toThrow();
+    await expect(graph.poll(flow.flowId, context)).rejects.toThrow(/not found/u);
+  });
+
+  it("accepts Microsoft's redirect on the IPv6 loopback when localhost resolves there", async () => {
+    const secrets = memorySecrets();
+    const fetchImplementation = (async () =>
+      jsonResponse(tokenBody("offline_access Mail.Read"))) as typeof fetch;
+    const graph = provider(secrets.service, fetchImplementation);
+    const flow = await graph.connect(["mail.read"], lifecycle());
+    const { redirectUri, state } = flowParameters(flow);
+    if (!(await hasIpv6Loopback())) {
+      // Only the IPv4 listener exists here, and localhost cannot resolve to ::1.
+      await expect(
+        callback(redirectUri, { code: value("code-v6"), state }, { address: "::1" }),
+      ).rejects.toThrow();
+      await graph.close();
+      return;
+    }
+    const reply = await callback(
+      redirectUri,
+      { code: value("code-v6"), state },
+      { address: "::1" },
+    );
+    expect(reply.status).toBe(200);
+    await expect(graph.poll(flow.flowId, lifecycle())).resolves.toMatchObject({
+      state: "connected",
+    });
+  });
+
+  it("ignores redirects that are not Microsoft's answer to this sign-in", async () => {
+    const secrets = memorySecrets();
+    const fetchImplementation = vi.fn(async () =>
+      jsonResponse(tokenBody("offline_access Mail.Read")),
+    );
+    const graph = provider(secrets.service, fetchImplementation as unknown as typeof fetch);
+    const flow = await graph.connect(["mail.read"], lifecycle());
+    const { redirectUri, state } = flowParameters(flow);
+    const code = value("attacker-code");
+    const port = new URL(redirectUri).port;
+
+    for (const [query, options] of [
+      [{ code, state: "not-the-state" }, {}],
+      [{ code }, {}],
+      [{ state }, {}],
+      [{ code, state, error: "access_denied" }, {}],
+      [`?code=${code}&code=${code}&state=${state}`, {}],
+      [`?code=${code}&state=${state}&state=${state}`, {}],
+      [{ code: "", state }, {}],
+      [{ code, state }, { method: "POST" }],
+      [{ code, state }, { host: `evil.example:${port}` }],
+      [{ code, state }, { host: `127.0.0.1:${port}` }],
+    ] as const) {
+      const reply = await callback(redirectUri, query, options);
+      expect(reply.status).toBe(400);
+      expect(reply.body).toContain("not valid");
+    }
+    const wrongPath = new URL(redirectUri);
+    wrongPath.pathname = "/other";
+    await expect(callback(wrongPath.toString(), { code, state })).resolves.toMatchObject({
+      status: 400,
+    });
+
+    await expect(graph.poll(flow.flowId, lifecycle())).resolves.toMatchObject({
+      state: "pending",
+    });
+    expect(fetchImplementation).not.toHaveBeenCalled();
+    await approve(flow);
+    await expect(graph.poll(flow.flowId, lifecycle())).resolves.toMatchObject({
+      state: "connected",
+    });
+  });
+
+  it("reports a sign-in the user cancelled at Microsoft and stops listening", async () => {
+    for (const [error, message] of [
+      ["access_denied", "Microsoft sign-in was cancelled."],
+      ["invalid_request", "Microsoft sign-in did not complete. Start again."],
+    ] as const) {
+      const secrets = memorySecrets();
+      const fetchImplementation = vi.fn();
+      const graph = provider(secrets.service, fetchImplementation as unknown as typeof fetch);
+      const flow = await graph.connect(["mail.read"], lifecycle());
+      const { redirectUri, state } = flowParameters(flow);
+
+      const page = await callback(redirectUri, {
+        error,
+        error_description: `do not expose ${value("hostile")}`,
+        state,
+      });
+      expect(page.status).toBe(200);
+      expect(page.body).toContain("Microsoft 365 sign-in was not completed.");
+      expect(page.body).not.toContain(value("hostile"));
+      const result = await graph.poll(flow.flowId, lifecycle());
+      expect(result).toEqual({ state: "failed", retryAfterSeconds: null, message });
+      expect(JSON.stringify(result)).not.toContain(value("hostile"));
+      expect(fetchImplementation).not.toHaveBeenCalled();
+      await expect(callback(redirectUri, { code: value("late"), state })).rejects.toThrow();
+      await expect(graph.status()).resolves.toMatchObject({ state: "not_connected" });
+    }
+  });
+
+  it("expires an unanswered sign-in and closes its listener", async () => {
+    const secrets = memorySecrets();
+    const graph = provider(secrets.service, vi.fn() as unknown as typeof fetch);
+    const flow = await graph.connect(["mail.read"], lifecycle());
+    const { redirectUri, state } = flowParameters(flow);
+    const realNow = Date.now;
+    const later = Date.parse(flow.expiresAt) + 1;
+    Date.now = () => later;
+    try {
+      await expect(graph.poll(flow.flowId, lifecycle())).resolves.toEqual({
+        state: "expired",
+        retryAfterSeconds: null,
+        message: "Sign-in expired. Start again.",
+      });
+    } finally {
+      Date.now = realNow;
+    }
+    await expect(callback(redirectUri, { code: value("late"), state })).rejects.toThrow();
+    await expect(graph.status()).resolves.toMatchObject({ state: "not_connected" });
+  });
+
+  it("closes a pending sign-in's listener on disconnect and on close", async () => {
+    for (const end of ["disconnect", "close"] as const) {
+      const secrets = memorySecrets();
+      const graph = provider(secrets.service, vi.fn() as unknown as typeof fetch);
+      const flow = await graph.connect(["mail.read"], lifecycle());
+      const { redirectUri, state } = flowParameters(flow);
+      if (end === "disconnect") await graph.disconnect(lifecycle());
+      else await graph.close();
+      await expect(callback(redirectUri, { code: value("late"), state })).rejects.toThrow();
+      if (end === "disconnect") {
+        await expect(graph.poll(flow.flowId, lifecycle())).rejects.toThrow(/not found/u);
+      }
+    }
+  });
+
+  it("shows the account picker without an account hint when adding abilities", async () => {
+    const secrets = memorySecrets();
+    secrets.values.set(
+      MICROSOFT_GRAPH_SECRET_SUFFIX,
+      new TextEncoder().encode(
+        JSON.stringify({
+          version: 3,
+          [storedRefreshField]: storedFixtureValue,
+          grantedScopes: ["Mail.Read"],
+          grantedCapabilities: ["mail.read"],
+          updatedAt: new Date(0).toISOString(),
+          account: {
+            tenantId: TEST_CONFIGURATION.tenantId,
+            objectId: "33333333-3333-4333-8333-333333333333",
+            address: "person@example.edu",
+            displayName: "Person",
+          },
+        }),
+      ),
+    );
+    const graph = provider(secrets.service, vi.fn() as unknown as typeof fetch);
+    const flow = await graph.connect(["calendar.read"], lifecycle());
+    const { url } = flowParameters(flow);
+    // Entra rejects prompt=select_account together with an account hint.
+    expect(url.searchParams.has("login_hint")).toBe(false);
+    expect(url.searchParams.get("prompt")).toBe("select_account");
+    expect(url.searchParams.get("scope")).toBe("offline_access Calendars.Read Mail.Read");
+    await graph.close();
   });
 
   it("rejects undeclared capabilities, duplicate capabilities, and connection submissions", async () => {
@@ -364,57 +655,27 @@ describe("MicrosoftGraphProvider contract", () => {
     ).rejects.toThrow(/rejects submissions/u);
   });
 
-  it("rejects a verification URL outside fixed Microsoft identity hosts", async () => {
-    const secrets = memorySecrets();
-    const fetchImplementation = (async () =>
-      jsonResponse({
-        ...deviceBody(),
-        verification_uri: "https://example.invalid/device",
-      })) as typeof fetch;
-    await expect(
-      provider(secrets.service, fetchImplementation).connect(["mail.read"], lifecycle()),
-    ).rejects.toThrow(/verification address/u);
-  });
-
-  it("accepts Microsoft's current login.microsoft.com device verification host", async () => {
-    const secrets = memorySecrets();
-    const fetchImplementation = (async () =>
-      jsonResponse({
-        ...deviceBody(),
-        verification_uri: "https://login.microsoft.com/device",
-        verification_uri_complete: undefined,
-      })) as typeof fetch;
-
-    await expect(
-      provider(secrets.service, fetchImplementation).connect(["mail.read"], lifecycle()),
-    ).resolves.toMatchObject({
-      verificationUri: "https://login.microsoft.com/device",
-      verificationUriComplete: null,
-    });
-  });
-
   it("admits token redemption before credential commit and stores only the package-local refresh credential", async () => {
     const secrets = memorySecrets();
     const events: string[] = [];
-    const fetchImplementation = (async (input: RequestInfo | URL) => {
-      const url = String(input);
-      events.push(url.endsWith("/devicecode") ? "device" : "token");
-      return url.endsWith("/devicecode")
-        ? jsonResponse(deviceBody())
-        : jsonResponse(tokenBody("offline_access Mail.Read"));
+    const fetchImplementation = (async () => {
+      events.push("token");
+      return jsonResponse(tokenBody("offline_access Mail.Read"));
     }) as typeof fetch;
     const graph = provider(secrets.service, fetchImplementation);
     const context = lifecycle(events);
 
     const flow = await graph.connect(["mail.read"], context);
+    await approve(flow);
     await graph.poll(flow.flowId, context);
 
-    expect(events).toEqual(["device", "beginCommit", "token"]);
+    expect(events).toEqual(["beginCommit", "token"]);
     expect(context.beginCommit).toHaveBeenCalledOnce();
     expect([...secrets.values.keys()]).toEqual([MICROSOFT_GRAPH_SECRET_SUFFIX]);
     const persisted = new TextDecoder().decode(secrets.values.get(MICROSOFT_GRAPH_SECRET_SUFFIX));
     expect(persisted).toContain(value("refresh-one"));
     expect(persisted).not.toContain(value("access-one"));
+    expect(persisted).not.toContain(value("authorization-code"));
     expect(await graph.status()).toMatchObject({
       state: "connected",
       grantedCapabilities: ["mail.read"],
@@ -423,20 +684,19 @@ describe("MicrosoftGraphProvider contract", () => {
 
   it("accepts additive previously-consented scopes without broadening Graph access", async () => {
     const secrets = memorySecrets();
-    const fetchImplementation = (async (input: RequestInfo | URL) =>
-      String(input).endsWith("/devicecode")
-        ? jsonResponse(deviceBody())
-        : jsonResponse(
-            tokenBody(
-              "Calendars.Read Calendars.ReadWrite Chat.Read Chat.ReadWrite Contacts.Read " +
-                "Contacts.ReadWrite email Files.Read Files.ReadWrite Mail.Read Mail.ReadWrite " +
-                "Mail.Send offline_access Presence.Read Tasks.Read Tasks.ReadWrite User.Read " +
-                "User.ReadBasic.All profile openid",
-            ),
-          )) as typeof fetch;
+    const fetchImplementation = (async () =>
+      jsonResponse(
+        tokenBody(
+          "Calendars.Read Calendars.ReadWrite Chat.Read Chat.ReadWrite Contacts.Read " +
+            "Contacts.ReadWrite email Files.Read Files.ReadWrite Mail.Read Mail.ReadWrite " +
+            "Mail.Send offline_access Presence.Read Tasks.Read Tasks.ReadWrite User.Read " +
+            "User.ReadBasic.All profile openid",
+        ),
+      )) as typeof fetch;
     const graph = provider(secrets.service, fetchImplementation);
 
     const flow = await graph.connect(["mail.read", "calendar.read"], lifecycle());
+    await approve(flow);
     await expect(graph.poll(flow.flowId, lifecycle())).resolves.toMatchObject({
       state: "connected",
     });
@@ -472,9 +732,7 @@ describe("MicrosoftGraphProvider contract", () => {
     ] as const) {
       const secrets = memorySecrets();
       const fetchImplementation = (async (input: RequestInfo | URL) =>
-        String(input).endsWith("/devicecode")
-          ? jsonResponse(deviceBody(selected))
-          : jsonResponse(tokenBody("offline_access Mail.ReadWrite", selected))) as typeof fetch;
+        jsonResponse(tokenBody("offline_access Mail.ReadWrite", selected))) as typeof fetch;
       const graph = provider(secrets.service, fetchImplementation);
 
       await authorize(graph, [selected]);
@@ -503,11 +761,10 @@ describe("MicrosoftGraphProvider contract", () => {
     for (const scopes of ["offline_access Calendars.Read", "offline_access Mail.Read Mail.Read"]) {
       const secrets = memorySecrets();
       const fetchImplementation = (async (input: RequestInfo | URL) =>
-        String(input).endsWith("/devicecode")
-          ? jsonResponse(deviceBody())
-          : jsonResponse(tokenBody(scopes))) as typeof fetch;
+        jsonResponse(tokenBody(scopes))) as typeof fetch;
       const graph = provider(secrets.service, fetchImplementation);
       const flow = await graph.connect(["mail.read"], lifecycle());
+      await approve(flow);
       await expect(graph.poll(flow.flowId, lifecycle())).rejects.toThrow(/scope/u);
       expect(await graph.status()).toMatchObject({ state: "error", grantedCapabilities: [] });
     }
@@ -516,7 +773,6 @@ describe("MicrosoftGraphProvider contract", () => {
   it("accepts omitted OAuth scope only as the exactly requested unchanged set", async () => {
     const secrets = memorySecrets();
     const fetchImplementation = (async (input: RequestInfo | URL) => {
-      if (String(input).endsWith("/devicecode")) return jsonResponse(deviceBody());
       const body = tokenBody("offline_access Mail.Read");
       delete body.scope;
       return jsonResponse(body);
@@ -531,18 +787,17 @@ describe("MicrosoftGraphProvider contract", () => {
 
   it("sanitizes hostile OAuth errors instead of surfacing remote descriptions", async () => {
     const secrets = memorySecrets();
-    const fetchImplementation = (async (input: RequestInfo | URL) =>
-      String(input).endsWith("/devicecode")
-        ? jsonResponse(deviceBody())
-        : jsonResponse(
-            {
-              error: "access_denied",
-              error_description: `do not expose ${value("refresh-hostile")}`,
-            },
-            400,
-          )) as typeof fetch;
+    const fetchImplementation = (async () =>
+      jsonResponse(
+        {
+          error: "invalid_grant",
+          error_description: `do not expose ${value("refresh-hostile")}`,
+        },
+        400,
+      )) as typeof fetch;
     const graph = provider(secrets.service, fetchImplementation);
     const flow = await graph.connect(["mail.read"], lifecycle());
+    await approve(flow);
     const result = await graph.poll(flow.flowId, lifecycle());
     expect(result).toEqual({
       state: "failed",
@@ -550,67 +805,66 @@ describe("MicrosoftGraphProvider contract", () => {
       message: "Microsoft sign-in failed. Start again.",
     });
     expect(JSON.stringify(result)).not.toContain(value("refresh-hostile"));
+    await expect(graph.status()).resolves.toMatchObject({ state: "not_connected" });
   });
 
-  it("prevents concurrent device-code replay and supersedes older flows", async () => {
+  it("prevents concurrent code replay and supersedes older flows", async () => {
     const secrets = memorySecrets();
-    let deviceCount = 0;
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const fetchImplementation = (async (input: RequestInfo | URL) => {
-      if (String(input).endsWith("/devicecode")) {
-        deviceCount += 1;
-        return jsonResponse(deviceBody(String(deviceCount)));
-      }
+    let tokenCalls = 0;
+    const fetchImplementation = (async () => {
+      tokenCalls += 1;
       await gate;
-      return jsonResponse({ error: "authorization_pending" }, 400);
+      return jsonResponse(tokenBody("offline_access Calendars.Read"));
     }) as typeof fetch;
     const graph = provider(secrets.service, fetchImplementation);
     const older = await graph.connect(["mail.read"], lifecycle());
     const newer = await graph.connect(["calendar.read"], lifecycle());
     await expect(graph.poll(older.flowId, lifecycle())).rejects.toThrow(/not found/u);
+    const olderRedirect = flowParameters(older);
+    await expect(
+      callback(olderRedirect.redirectUri, { code: value("old"), state: olderRedirect.state }),
+    ).rejects.toThrow();
+    await approve(newer);
     const first = graph.poll(newer.flowId, lifecycle());
     await expect(graph.poll(newer.flowId, lifecycle())).rejects.toThrow(/already/u);
     release();
-    await expect(first).resolves.toMatchObject({ state: "pending" });
+    await expect(first).resolves.toMatchObject({ state: "connected" });
+    expect(tokenCalls).toBe(1);
   });
 
-  it("keeps the newest concurrent connect attempt when responses finish out of order", async () => {
-    const secrets = memorySecrets();
-    const releases: Array<() => void> = [];
-    let markBothStarted!: () => void;
-    const bothStarted = new Promise<void>((resolve) => {
-      markBothStarted = resolve;
+  it("keeps the newest concurrent connect attempt when they finish out of order", async () => {
+    let markOlderPaused!: () => void;
+    const olderPaused = new Promise<void>((resolve) => {
+      markOlderPaused = resolve;
     });
-    const fetchImplementation = (async () => {
-      if (releases.length >= 2) return jsonResponse({ error: "authorization_pending" }, 400);
-      const index = releases.length;
-      await new Promise<void>((resolve) => {
-        releases.push(resolve);
-        if (releases.length === 2) markBothStarted();
-      });
-      return jsonResponse(deviceBody(String(index + 1)));
-    }) as typeof fetch;
-    const graph = provider(secrets.service, fetchImplementation);
+    let releaseOlder!: () => void;
+    const olderGate = new Promise<void>((resolve) => {
+      releaseOlder = resolve;
+    });
+    const secrets = controlledSecrets({
+      pauseGetCall: 1,
+      getPaused: markOlderPaused,
+      getGate: olderGate,
+    });
+    const graph = provider(secrets.service, vi.fn() as unknown as typeof fetch);
     const older = graph.connect(["mail.read"], lifecycle());
-    const newer = graph.connect(["calendar.read"], lifecycle());
-    await bothStarted;
-    releases[1]?.();
-    const newestFlow = await newer;
-    releases[0]?.();
+    await olderPaused;
+    const newestFlow = await graph.connect(["calendar.read"], lifecycle());
+    releaseOlder();
     await expect(older).rejects.toThrow(/superseded/u);
-    expect(newestFlow.kind).toBe("device_code");
+    expect(newestFlow.kind).toBe("authorization_url");
     await expect(graph.poll(newestFlow.flowId, lifecycle())).resolves.toMatchObject({
       state: "pending",
     });
+    await graph.close();
   });
 
-  it("does not poison a replacement flow when a superseded poll returns pending", async () => {
+  it("does not poison a replacement flow when a superseded poll is refused", async () => {
     const secrets = memorySecrets();
-    let deviceCount = 0;
-    let tokenCount = 0;
     let releaseOlderPoll!: () => void;
     let markOlderPollStarted!: () => void;
     const olderPollStarted = new Promise<void>((resolve) => {
@@ -619,20 +873,14 @@ describe("MicrosoftGraphProvider contract", () => {
     const olderPollGate = new Promise<void>((resolve) => {
       releaseOlderPoll = resolve;
     });
-    const fetchImplementation = (async (input: RequestInfo | URL) => {
-      if (String(input).endsWith("/devicecode")) {
-        deviceCount += 1;
-        return jsonResponse(deviceBody(String(deviceCount)));
-      }
-      tokenCount += 1;
-      if (tokenCount === 1) {
-        markOlderPollStarted();
-        await olderPollGate;
-      }
-      return jsonResponse({ error: "authorization_pending" }, 400);
+    const fetchImplementation = (async () => {
+      markOlderPollStarted();
+      await olderPollGate;
+      return jsonResponse({ error: "invalid_grant" }, 400);
     }) as typeof fetch;
     const graph = provider(secrets.service, fetchImplementation);
     const older = await graph.connect(["mail.read"], lifecycle());
+    await approve(older);
     const olderPoll = graph.poll(older.flowId, lifecycle());
     await olderPollStarted;
     const newer = await graph.connect(["calendar.read"], lifecycle());
@@ -642,38 +890,125 @@ describe("MicrosoftGraphProvider contract", () => {
     await expect(graph.poll(newer.flowId, lifecycle())).resolves.toMatchObject({
       state: "pending",
     });
+    await graph.close();
+  });
+
+  it("lets a replacement sign-in finish when a replaced poll's code is redeemed late", async () => {
+    const secrets = memorySecrets();
+    let release!: () => void;
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let tokenCalls = 0;
+    const fetchImplementation = (async () => {
+      tokenCalls += 1;
+      if (tokenCalls === 1) {
+        markStarted();
+        await gate;
+        return jsonResponse(tokenBody("offline_access Mail.Read", "replaced"));
+      }
+      return jsonResponse(tokenBody("offline_access Calendars.Read", "replacement"));
+    }) as typeof fetch;
+    const graph = provider(secrets.service, fetchImplementation);
+    const older = await graph.connect(["mail.read"], lifecycle());
+    await approve(older);
+    const olderPoll = graph.poll(older.flowId, lifecycle());
+    await started;
+    const newer = await graph.connect(["calendar.read"], lifecycle());
+    release();
+    await expect(olderPoll).rejects.toThrow(/superseded/u);
+    expect(secrets.values.has(MICROSOFT_GRAPH_SECRET_SUFFIX)).toBe(false);
+    await expect(graph.status()).resolves.toMatchObject({ state: "connecting" });
+    await approve(newer);
+    await expect(graph.poll(newer.flowId, lifecycle())).resolves.toMatchObject({
+      state: "connected",
+    });
+    await expect(graph.status()).resolves.toMatchObject({
+      state: "connected",
+      grantedCapabilities: ["calendar.read"],
+    });
+  });
+
+  it("does not redeem a code once a newer Connect replaced its flow during admission", async () => {
+    const secrets = memorySecrets();
+    const fetchImplementation = vi.fn(async () =>
+      jsonResponse(tokenBody("offline_access Mail.Read")),
+    );
+    const graph = provider(secrets.service, fetchImplementation as unknown as typeof fetch);
+    const older = await graph.connect(["mail.read"], lifecycle());
+    await approve(older);
+    let admit!: () => void;
+    const admission = new Promise<void>((resolve) => {
+      admit = resolve;
+    });
+    const controller = new AbortController();
+    const olderPoll = graph.poll(older.flowId, {
+      signal: controller.signal,
+      beginCommit: async () => {
+        await admission;
+        return controller.signal;
+      },
+    });
+    const newer = await graph.connect(["calendar.read"], lifecycle());
+    admit();
+    await expect(olderPoll).rejects.toThrow(/superseded/u);
+    expect(fetchImplementation).not.toHaveBeenCalled();
+    await expect(graph.poll(newer.flowId, lifecycle())).resolves.toMatchObject({
+      state: "pending",
+    });
+    await graph.close();
+  });
+
+  it("still reports expiry after the expiry timer ended the sign-in", async () => {
+    const secrets = memorySecrets();
+    const graph = provider(secrets.service, vi.fn() as unknown as typeof fetch);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const flow = await graph.connect(["mail.read"], lifecycle());
+      const { redirectUri, state } = flowParameters(flow);
+      await vi.advanceTimersByTimeAsync(10 * 60_000 + 1);
+      vi.useRealTimers();
+      await expect(callback(redirectUri, { code: value("late"), state })).rejects.toThrow();
+      await expect(graph.poll(flow.flowId, lifecycle())).resolves.toEqual({
+        state: "expired",
+        retryAfterSeconds: null,
+        message: "Sign-in expired. Start again.",
+      });
+      await expect(graph.poll(flow.flowId, lifecycle())).rejects.toThrow(/not found/u);
+    } finally {
+      vi.useRealTimers();
+      await graph.close();
+    }
   });
 
   it("rejects a connect snapshot made stale by an overlapping credential commit", async () => {
-    const secrets = memorySecrets();
-    let deviceCount = 0;
-    let releaseReplacement!: () => void;
-    let markReplacementStarted!: () => void;
-    const replacementStarted = new Promise<void>((resolve) => {
-      markReplacementStarted = resolve;
+    let markReplacementPaused!: () => void;
+    const replacementPaused = new Promise<void>((resolve) => {
+      markReplacementPaused = resolve;
     });
+    let releaseReplacement!: () => void;
     const replacementGate = new Promise<void>((resolve) => {
       releaseReplacement = resolve;
     });
-    const fetchImplementation = (async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.endsWith("/devicecode")) {
-        deviceCount += 1;
-        if (deviceCount === 2) {
-          markReplacementStarted();
-          await replacementGate;
-        }
-        return jsonResponse(deviceBody(String(deviceCount)));
-      }
-      return jsonResponse(tokenBody("offline_access Mail.Read"));
-    }) as typeof fetch;
+    const secrets = controlledSecrets({
+      pauseGetCall: 2,
+      getPaused: markReplacementPaused,
+      getGate: replacementGate,
+    });
+    const fetchImplementation = (async () =>
+      jsonResponse(tokenBody("offline_access Mail.Read"))) as typeof fetch;
     const graph = provider(secrets.service, fetchImplementation);
     const mailFlow = await graph.connect(["mail.read"], lifecycle());
+    await approve(mailFlow);
     const calendarConnect = graph.connect(["calendar.read"], lifecycle());
-    await replacementStarted;
+    await replacementPaused;
     await graph.poll(mailFlow.flowId, lifecycle());
     releaseReplacement();
-    await expect(calendarConnect).rejects.toThrow(/superseded/u);
+    await expect(calendarConnect).rejects.toThrow(/credential changed|superseded/u);
     expect(await graph.status()).toMatchObject({
       state: "connected",
       grantedCapabilities: ["mail.read"],
@@ -821,7 +1156,6 @@ describe("MicrosoftGraphProvider contract", () => {
     secrets.values.set(MICROSOFT_GRAPH_SECRET_SUFFIX, storedCredential());
     let tokenCalls = 0;
     const fetchImplementation = (async (input: RequestInfo | URL) => {
-      if (String(input).endsWith("/devicecode")) return jsonResponse(deviceBody());
       tokenCalls += 1;
       return tokenCalls === 1
         ? jsonResponse(tokenBody("offline_access Mail.Read", "refreshed"))
@@ -830,6 +1164,7 @@ describe("MicrosoftGraphProvider contract", () => {
     const graph = provider(secrets.service, fetchImplementation);
 
     const flow = await graph.connect(["calendar.read"], lifecycle());
+    await approve(flow);
     await graph.prepare(lifecycle());
     await expect(graph.poll(flow.flowId, lifecycle())).resolves.toMatchObject({
       state: "connected",
@@ -853,11 +1188,10 @@ describe("MicrosoftGraphProvider contract", () => {
   it("fails status closed after an uncertain successful-write failure", async () => {
     const secrets = memorySecrets({ failSetAfterWrite: true });
     const fetchImplementation = (async (input: RequestInfo | URL) =>
-      String(input).endsWith("/devicecode")
-        ? jsonResponse(deviceBody())
-        : jsonResponse(tokenBody("offline_access Mail.Read"))) as typeof fetch;
+      jsonResponse(tokenBody("offline_access Mail.Read"))) as typeof fetch;
     const graph = provider(secrets.service, fetchImplementation);
     const flow = await graph.connect(["mail.read"], lifecycle());
+    await approve(flow);
     await expect(graph.poll(flow.flowId, lifecycle())).rejects.toThrow(/uncertain set/u);
     expect(await graph.status()).toMatchObject({ state: "error", grantedCapabilities: [] });
   });
@@ -879,7 +1213,6 @@ describe("MicrosoftGraphProvider contract", () => {
     });
     let tokenCalls = 0;
     const fetchImplementation = (async (input: RequestInfo | URL) => {
-      if (String(input).endsWith("/devicecode")) return jsonResponse(deviceBody());
       tokenCalls += 1;
       return jsonResponse(
         tokenBody(
@@ -890,6 +1223,7 @@ describe("MicrosoftGraphProvider contract", () => {
     const graph = provider(secrets.service, fetchImplementation);
     await authorize(graph);
     const incremental = await graph.connect(["calendar.read"], lifecycle());
+    await approve(incremental);
     const status = graph.status();
     await statusReadPaused;
     await expect(graph.poll(incremental.flowId, lifecycle())).rejects.toThrow(/uncertain set/u);
@@ -925,10 +1259,7 @@ describe("MicrosoftGraphProvider contract", () => {
     });
   });
 
-  it("rejects a device-code response when another admitted flow makes credentials uncertain", async () => {
-    const secrets = controlledSecrets({ failSetAfterWriteCall: 2 });
-    let deviceCalls = 0;
-    let tokenCalls = 0;
+  it("rejects a sign-in start when another admitted flow makes credentials uncertain", async () => {
     let releaseReplacement!: () => void;
     let markReplacementStarted!: () => void;
     const replacementStarted = new Promise<void>((resolve) => {
@@ -937,15 +1268,15 @@ describe("MicrosoftGraphProvider contract", () => {
     const replacementGate = new Promise<void>((resolve) => {
       releaseReplacement = resolve;
     });
-    const fetchImplementation = (async (input: RequestInfo | URL) => {
-      if (String(input).endsWith("/devicecode")) {
-        deviceCalls += 1;
-        if (deviceCalls === 3) {
-          markReplacementStarted();
-          await replacementGate;
-        }
-        return jsonResponse(deviceBody(String(deviceCalls)));
-      }
+    // Reads: the first sign-in, the incremental one, then the replacement, which waits.
+    const secrets = controlledSecrets({
+      failSetAfterWriteCall: 2,
+      pauseGetCall: 3,
+      getPaused: markReplacementStarted,
+      getGate: replacementGate,
+    });
+    let tokenCalls = 0;
+    const fetchImplementation = (async () => {
       tokenCalls += 1;
       return jsonResponse(
         tokenBody(
@@ -956,6 +1287,7 @@ describe("MicrosoftGraphProvider contract", () => {
     const graph = provider(secrets.service, fetchImplementation);
     await authorize(graph);
     const incremental = await graph.connect(["calendar.read"], lifecycle());
+    await approve(incremental);
     const replacement = graph.connect(["calendar.read"], lifecycle());
     await replacementStarted;
     await expect(graph.poll(incremental.flowId, lifecycle())).rejects.toThrow(/uncertain set/u);
@@ -984,7 +1316,6 @@ describe("MicrosoftGraphProvider contract", () => {
       markPollTokenReturned = resolve;
     });
     const fetchImplementation = (async (input: RequestInfo | URL) => {
-      if (String(input).endsWith("/devicecode")) return jsonResponse(deviceBody());
       tokenCalls += 1;
       if (tokenCalls === 2) {
         markRefreshStarted();
@@ -1002,6 +1333,7 @@ describe("MicrosoftGraphProvider contract", () => {
       await authorize(graph);
       vi.advanceTimersByTime(3_600_000);
       const incremental = await graph.connect(["calendar.read"], lifecycle());
+      await approve(incremental);
 
       const preparing = graph.prepare({
         signal: new AbortController().signal,
@@ -1042,11 +1374,10 @@ describe("MicrosoftGraphProvider contract", () => {
   it("refuses credential mutation when Harness commit admission is absent", async () => {
     const secrets = memorySecrets();
     const fetchImplementation = (async (input: RequestInfo | URL) =>
-      String(input).endsWith("/devicecode")
-        ? jsonResponse(deviceBody())
-        : jsonResponse(tokenBody("offline_access Mail.Read"))) as typeof fetch;
+      jsonResponse(tokenBody("offline_access Mail.Read"))) as typeof fetch;
     const graph = provider(secrets.service, fetchImplementation);
     const flow = await graph.connect(["mail.read"], lifecycle());
+    await approve(flow);
     await expect(graph.poll(flow.flowId)).rejects.toThrow(/commit admission/u);
     expect(secrets.values.has(MICROSOFT_GRAPH_SECRET_SUFFIX)).toBe(false);
   });
@@ -1076,13 +1407,13 @@ describe("MicrosoftGraphProvider contract", () => {
       releaseToken = resolve;
     });
     const fetchImplementation = (async (input: RequestInfo | URL) => {
-      if (String(input).endsWith("/devicecode")) return jsonResponse(deviceBody());
       markTokenStarted();
       await tokenGate;
       return jsonResponse(tokenBody("offline_access Mail.Read"));
     }) as typeof fetch;
     const graph = provider(secrets.service, fetchImplementation);
     const flow = await graph.connect(["mail.read"], lifecycle());
+    await approve(flow);
     const polling = graph.poll(flow.flowId, lifecycle());
     await tokenStarted;
     await graph.disconnect(lifecycle());
@@ -1110,7 +1441,6 @@ describe("MicrosoftGraphProvider tools", () => {
     let graphRequests = 0;
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) {
         tokenRequests += 1;
         return jsonResponse(tokenBody("offline_access Mail.Read", String(tokenRequests)));
@@ -1143,7 +1473,6 @@ describe("MicrosoftGraphProvider tools", () => {
     const secrets = memorySecrets();
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Mail.Read"));
       return jsonResponse({ error: { code: "fixture" } }, status);
     }) as typeof fetch;
@@ -1157,7 +1486,6 @@ describe("MicrosoftGraphProvider tools", () => {
     const secrets = memorySecrets();
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Mail.ReadWrite"));
       return new Response("<html>Access denied by proxy</html>", {
         status: 403,
@@ -1177,7 +1505,6 @@ describe("MicrosoftGraphProvider tools", () => {
     const commit = new AbortController();
     const fetchImplementation = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Mail.ReadWrite"));
       const body = new ReadableStream<Uint8Array>({
         start(stream) {
@@ -1210,7 +1537,6 @@ describe("MicrosoftGraphProvider tools", () => {
     const requests: string[] = [];
     const fetchImplementation = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Mail.ReadWrite"));
       requests.push(`${init?.method ?? "GET"} ${new URL(url).pathname}`);
       if (
@@ -1244,7 +1570,6 @@ describe("MicrosoftGraphProvider tools", () => {
     const secrets = memorySecrets();
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) {
         return jsonResponse(tokenBody("offline_access Mail.ReadWrite"));
       }
@@ -1276,7 +1601,6 @@ describe("MicrosoftGraphProvider tools", () => {
     });
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Mail.Read"));
       markGraphStarted();
       await graphGate;
@@ -1346,7 +1670,6 @@ describe("MicrosoftGraphProvider tools", () => {
     const fetchImplementation = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       calls.push({ url, init });
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Mail.Read"));
       if (url.includes("/me/messages?")) {
         return jsonResponse({
@@ -1462,7 +1785,6 @@ describe("MicrosoftGraphProvider tools", () => {
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
       calls.push(url);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Calendars.Read"));
       if (url.endsWith("/me/events/event%2Fid%3Ffixture")) {
         return jsonResponse({
@@ -1614,7 +1936,6 @@ describe("MicrosoftGraphProvider tools", () => {
     };
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) {
         return jsonResponse(tokenBody("offline_access Mail.Read Calendars.Read"));
       }
@@ -1725,7 +2046,6 @@ describe("MicrosoftGraphProvider tools", () => {
     };
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) {
         return jsonResponse(tokenBody("offline_access Mail.Read Calendars.Read"));
       }
@@ -1793,7 +2113,6 @@ describe("MicrosoftGraphProvider tools", () => {
     let attachedItemType = "#microsoft.graph.eventMessageRequest";
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Mail.Read"));
       return jsonResponse({
         "@odata.type": "#microsoft.graph.itemAttachment",
@@ -1858,7 +2177,6 @@ describe("MicrosoftGraphProvider tools", () => {
     const secrets = memorySecrets();
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Mail.Read"));
       return jsonResponse({
         "@odata.type": "#microsoft.graph.itemAttachment",
@@ -1914,7 +2232,6 @@ describe("MicrosoftGraphProvider tools", () => {
     const secrets = memorySecrets();
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Mail.Read"));
       return jsonResponse({
         "@odata.type": "microsoft.graph.itemAttachment",
@@ -1947,7 +2264,6 @@ describe("MicrosoftGraphProvider tools", () => {
     const graphCalls: Array<{ readonly url: string; readonly init?: RequestInit }> = [];
     const fetchImplementation = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Mail.ReadWrite"));
       graphCalls.push({ url, init });
       return jsonResponse(
@@ -2100,7 +2416,6 @@ describe("MicrosoftGraphProvider tools", () => {
     const graphCalls: Array<{ readonly url: string; readonly init?: RequestInit }> = [];
     const fetchImplementation = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Mail.ReadWrite"));
       graphCalls.push({ url, init });
       return respond({ url, init });
@@ -2357,7 +2672,6 @@ describe("MicrosoftGraphProvider tools", () => {
     const graphCalls: Array<{ readonly url: string; readonly init?: RequestInit }> = [];
     const fetchImplementation = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) {
         return jsonResponse(tokenBody("offline_access Mail.Read Mail.ReadWrite"));
       }
@@ -2508,7 +2822,6 @@ describe("MicrosoftGraphProvider tools", () => {
     const graphCalls: Array<{ readonly url: string; readonly init?: RequestInit }> = [];
     const fetchImplementation = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) {
         return jsonResponse(tokenBody("offline_access Mail.ReadWrite"));
       }
@@ -2542,7 +2855,6 @@ describe("MicrosoftGraphProvider tools", () => {
     const graphCalls: Array<{ readonly url: string; readonly init?: RequestInit }> = [];
     const fetchImplementation = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) {
         return jsonResponse(tokenBody("offline_access Mail.ReadWrite"));
       }
@@ -2590,7 +2902,6 @@ describe("MicrosoftGraphProvider tools", () => {
     let graphCalls = 0;
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Mail.ReadWrite"));
       graphCalls += 1;
       return jsonResponse({ id: "draft-1", isDraft: true }, 201);
@@ -2660,7 +2971,6 @@ describe("MicrosoftGraphProvider tools", () => {
       let graphCalls = 0;
       const fetchImplementation = (async (input: RequestInfo | URL) => {
         const url = String(input);
-        if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
         if (url.endsWith("/token")) {
           return jsonResponse(
             tokenBody("offline_access Mail.ReadWrite Calendars.ReadWrite Chat.ReadWrite"),
@@ -2720,7 +3030,6 @@ describe("MicrosoftGraphProvider tools", () => {
     };
     const fetchImplementation = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token"))
         return jsonResponse(tokenBody("offline_access Calendars.ReadWrite"));
       graphCalls.push({ url, init });
@@ -2808,7 +3117,6 @@ describe("MicrosoftGraphProvider tools", () => {
     };
     const fetchImplementation = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token"))
         return jsonResponse(tokenBody("offline_access Chat.Read Chat.ReadWrite"));
       graphCalls.push({ url, init });
@@ -2919,7 +3227,6 @@ describe("MicrosoftGraphProvider tools", () => {
     };
     const fetchImplementation = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) {
         return jsonResponse(tokenBody("offline_access Chat.Read Chat.ReadWrite"));
       }
@@ -2974,7 +3281,6 @@ describe("MicrosoftGraphProvider tools", () => {
     const secrets = memorySecrets();
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Calendars.Read"));
       return jsonResponse({
         value: [
@@ -3022,7 +3328,6 @@ describe("MicrosoftGraphProvider tools", () => {
     let webLink = "https://example.invalid/calendar";
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Calendars.Read"));
       return jsonResponse({
         id: "event-1",
@@ -3051,7 +3356,6 @@ describe("MicrosoftGraphProvider tools", () => {
     let graphCalls = 0;
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token"))
         return jsonResponse(tokenBody("offline_access Mail.Read Calendars.Read"));
       graphCalls += 1;
@@ -3118,7 +3422,6 @@ describe("MicrosoftGraphProvider tools", () => {
     let graphCalls = 0;
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) {
         return jsonResponse(
           tokenBody("offline_access Mail.ReadWrite Calendars.ReadWrite Chat.Read Chat.ReadWrite"),
@@ -3240,7 +3543,6 @@ describe("MicrosoftGraphProvider tools", () => {
     let graphCalls = 0;
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Calendars.Read"));
       graphCalls += 1;
       return jsonResponse({ value: [] });
@@ -3259,7 +3561,6 @@ describe("MicrosoftGraphProvider tools", () => {
     let graphCalls = 0;
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Mail.Read"));
       graphCalls += 1;
       return jsonResponse({ value: [] });
@@ -3326,7 +3627,6 @@ describe("MicrosoftGraphProvider tools", () => {
     };
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Mail.Read"));
       return jsonResponse(response);
     }) as typeof fetch;
@@ -3357,7 +3657,6 @@ describe("MicrosoftGraphProvider tools", () => {
     const bodyContent = `${"a".repeat(49_999)}😀tail`;
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Mail.Read"));
       if (url.includes("/me/mailFolders/inbox/messages?")) {
         return jsonResponse({
@@ -3435,7 +3734,6 @@ describe("MicrosoftGraphProvider tools", () => {
     let boundaryContent = "x".repeat(30_000);
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Chat.Read"));
       return jsonResponse({
         value: [
@@ -3515,7 +3813,6 @@ describe("MicrosoftGraphProvider tools", () => {
     const graphUrls: Array<URL> = [];
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Chat.Read"));
       const request = new URL(url);
       graphUrls.push(request);
@@ -3579,7 +3876,6 @@ describe("MicrosoftGraphProvider tools", () => {
     let remoteResponse: unknown = { value: [] };
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Mail.Read"));
       return jsonResponse(remoteResponse);
     }) as typeof fetch;
@@ -3620,7 +3916,6 @@ describe("MicrosoftGraphProvider tools", () => {
     const secrets = memorySecrets();
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Mail.Read"));
       return jsonResponse({
         "@odata.type": "#microsoft.graph.referenceAttachment",
@@ -3659,7 +3954,6 @@ describe("MicrosoftGraphProvider tools", () => {
     const secrets = memorySecrets();
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Mail.Read"));
       return jsonResponse({ value: Array.from({ length: 26 }, (_, id) => ({ id })) });
     }) as typeof fetch;
@@ -3675,7 +3969,6 @@ describe("MicrosoftGraphProvider tools", () => {
     const secrets = memorySecrets();
     const fetchImplementation = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) {
         return jsonResponse(tokenBody("offline_access Mail.Read Mail.ReadWrite"));
       }
@@ -3704,7 +3997,6 @@ describe("MicrosoftGraphProvider tools", () => {
     const secrets = memorySecrets();
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Mail.Read"));
       return jsonResponse({ value: [], padding: "x".repeat(1024 * 1024) });
     }) as typeof fetch;
@@ -3721,12 +4013,8 @@ describe("MicrosoftGraphProvider tools", () => {
     let requests = 0;
     const fetchImplementation = ((_input: RequestInfo | URL, init?: RequestInit) => {
       requests += 1;
-      if (requests <= 2) {
-        return Promise.resolve(
-          requests === 1
-            ? jsonResponse(deviceBody())
-            : jsonResponse(tokenBody("offline_access Mail.Read")),
-        );
+      if (requests === 1) {
+        return Promise.resolve(jsonResponse(tokenBody("offline_access Mail.Read")));
       }
       return new Promise<Response>((_resolve, reject) => {
         if (init?.signal?.aborted) {
@@ -3761,7 +4049,6 @@ describe("MicrosoftGraphProvider tools", () => {
     const calls: string[] = [];
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody("offline_access Mail.Read"));
       calls.push(decodeURIComponent(url));
       return jsonResponse({ value: [] });
@@ -3792,12 +4079,8 @@ describe("MicrosoftGraphProvider tools", () => {
     });
     const fetchImplementation = ((_input: RequestInfo | URL, init?: RequestInit) => {
       requests += 1;
-      if (requests <= 2) {
-        return Promise.resolve(
-          requests === 1
-            ? jsonResponse(deviceBody())
-            : jsonResponse(tokenBody("offline_access Mail.Read")),
-        );
+      if (requests === 1) {
+        return Promise.resolve(jsonResponse(tokenBody("offline_access Mail.Read")));
       }
       markStarted();
       return new Promise<Response>((_resolve, reject) => {
@@ -3832,8 +4115,7 @@ describe("MicrosoftGraphProvider tools", () => {
     });
     const fetchImplementation = (async (_input: RequestInfo | URL) => {
       requests += 1;
-      if (requests === 1) return jsonResponse(deviceBody());
-      if (requests === 2) return jsonResponse(tokenBody("offline_access Mail.Read"));
+      if (requests === 1) return jsonResponse(tokenBody("offline_access Mail.Read"));
       markGraphStarted();
       await graphGate;
       return jsonResponse({ value: [] });
@@ -3851,7 +4133,6 @@ describe("MicrosoftGraphProvider tools", () => {
 
   it("does not return Graph data after an admitted credential mutation becomes uncertain", async () => {
     const secrets = controlledSecrets({ failSetAfterWriteCall: 2 });
-    let deviceCalls = 0;
     let tokenCalls = 0;
     let releaseGraph!: () => void;
     let markGraphStarted!: () => void;
@@ -3863,10 +4144,6 @@ describe("MicrosoftGraphProvider tools", () => {
     });
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) {
-        deviceCalls += 1;
-        return jsonResponse(deviceBody(String(deviceCalls)));
-      }
       if (url.endsWith("/token")) {
         tokenCalls += 1;
         return jsonResponse(
@@ -3884,6 +4161,7 @@ describe("MicrosoftGraphProvider tools", () => {
     const graph = provider(secrets.service, fetchImplementation);
     await authorize(graph);
     const incremental = await graph.connect(["calendar.read"], lifecycle());
+    await approve(incremental);
     const invocation = graph.invoke("microsoft365.mail.search", {});
     await graphStarted;
     await expect(graph.poll(incremental.flowId, lifecycle())).rejects.toThrow(/uncertain set/u);
@@ -3893,7 +4171,6 @@ describe("MicrosoftGraphProvider tools", () => {
 
   it("does not return old-session Graph data after a credential replacement", async () => {
     const secrets = memorySecrets();
-    let deviceCalls = 0;
     let tokenCalls = 0;
     let releaseGraph!: () => void;
     let markGraphStarted!: () => void;
@@ -3905,10 +4182,6 @@ describe("MicrosoftGraphProvider tools", () => {
     });
     const fetchImplementation = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) {
-        deviceCalls += 1;
-        return jsonResponse(deviceBody(String(deviceCalls)));
-      }
       if (url.endsWith("/token")) {
         tokenCalls += 1;
         return jsonResponse(
@@ -3927,6 +4200,7 @@ describe("MicrosoftGraphProvider tools", () => {
     const graph = provider(secrets.service, fetchImplementation);
     await authorize(graph);
     const replacement = await graph.connect(["calendar.read"], lifecycle());
+    await approve(replacement);
     const invocation = graph.invoke("microsoft365.mail.search", {});
     await graphStarted;
     await expect(graph.poll(replacement.flowId, lifecycle())).resolves.toMatchObject({
@@ -3981,7 +4255,6 @@ describe("MicrosoftGraphProvider OneDrive tools", () => {
     const calls: Array<{ readonly url: string; readonly init?: RequestInit }> = [];
     const fetchImplementation = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.endsWith("/devicecode")) return jsonResponse(deviceBody());
       if (url.endsWith("/token")) return jsonResponse(tokenBody(`offline_access ${scopes}`));
       calls.push({ url, init });
       return route(url, init);

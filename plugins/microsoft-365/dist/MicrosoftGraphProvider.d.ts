@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { type IntegrationConnectionSubmission, type IntegrationDeviceCodeConnectResult, type IntegrationInvocationContext, type IntegrationLifecycleContext, type IntegrationProvider, type IntegrationProviderPollResult, type IntegrationProviderStatus, type IntegrationSecretStore } from "./host-contract.js";
+import { type IntegrationAuthorizationUrlConnectResult, type IntegrationConnectionSubmission, type IntegrationInvocationContext, type IntegrationLifecycleContext, type IntegrationProvider, type IntegrationProviderPollResult, type IntegrationProviderStatus, type IntegrationSecretStore } from "./host-contract.js";
 /** Package-local suffix; the Harness adds the collision-free package namespace. */
 export declare const MICROSOFT_GRAPH_SECRET_SUFFIX = "oauth";
 export declare const MICROSOFT_GRAPH_PROVIDER_ID = "microsoft-graph";
@@ -645,7 +645,7 @@ export declare class MicrosoftGraphProvider implements IntegrationProvider {
     }];
     constructor(secrets: IntegrationSecretStore, configuration: MicrosoftGraphConfiguration, fetchImplementation?: Fetch, requestTimeoutMs?: number);
     status(context?: IntegrationInvocationContext): Promise<IntegrationProviderStatus>;
-    connect(capabilities: ReadonlyArray<string>, context?: IntegrationLifecycleContext, submission?: IntegrationConnectionSubmission): Promise<IntegrationDeviceCodeConnectResult>;
+    connect(capabilities: ReadonlyArray<string>, context?: IntegrationLifecycleContext, submission?: IntegrationConnectionSubmission): Promise<IntegrationAuthorizationUrlConnectResult>;
     poll(flowId: string, context?: IntegrationLifecycleContext): Promise<IntegrationProviderPollResult>;
     prepare(context?: IntegrationLifecycleContext): Promise<void>;
     disconnect(context?: IntegrationLifecycleContext): Promise<void>;
