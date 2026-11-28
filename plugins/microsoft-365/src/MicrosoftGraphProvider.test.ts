@@ -177,6 +177,15 @@ function callback(
   });
 }
 
+/** Whether this host can listen on the IPv6 loopback at all, decided apart from the provider. */
+function hasIpv6Loopback(): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const server = NodeHttp.createServer();
+    server.once("error", () => resolve(false));
+    server.listen({ host: "::1", port: 0 }, () => server.close(() => resolve(true)));
+  });
+}
+
 function flowParameters(flow: { readonly authorizationUrl: string }) {
   const url = new URL(flow.authorizationUrl);
   return {
@@ -476,15 +485,19 @@ describe("MicrosoftGraphProvider contract", () => {
     const graph = provider(secrets.service, fetchImplementation);
     const flow = await graph.connect(["mail.read"], lifecycle());
     const { redirectUri, state } = flowParameters(flow);
-    let reply: CallbackReply;
-    try {
-      reply = await callback(redirectUri, { code: value("code-v6"), state }, { address: "::1" });
-    } catch (error) {
-      // This system has no IPv6 loopback, so localhost resolves only to the IPv4 listener.
-      expect(String(error)).toMatch(/EADDRNOTAVAIL|ECONNREFUSED|EAFNOSUPPORT|ENETUNREACH/u);
+    if (!(await hasIpv6Loopback())) {
+      // Only the IPv4 listener exists here, and localhost cannot resolve to ::1.
+      await expect(
+        callback(redirectUri, { code: value("code-v6"), state }, { address: "::1" }),
+      ).rejects.toThrow();
       await graph.close();
       return;
     }
+    const reply = await callback(
+      redirectUri,
+      { code: value("code-v6"), state },
+      { address: "::1" },
+    );
     expect(reply.status).toBe(200);
     await expect(graph.poll(flow.flowId, lifecycle())).resolves.toMatchObject({
       state: "connected",
