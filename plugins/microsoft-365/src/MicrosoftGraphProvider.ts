@@ -2290,12 +2290,15 @@ export class MicrosoftGraphProvider implements IntegrationProvider {
         await listen(ipv6, "::1", port);
         servers = [ipv4, ipv6];
       } catch (error) {
-        if (errorCode(error) === "EADDRINUSE") {
+        const code = errorCode(error);
+        if (code === "EADDRNOTAVAIL" || code === "EAFNOSUPPORT") {
+          // No IPv6 loopback on this system, so `localhost` can only reach the IPv4 listener.
+          servers = [ipv4];
+        } else {
+          // Something else may hold this port on IPv6 (EADDRINUSE, or EACCES for an exclusive
+          // bind on Windows) and would receive the redirect. Try another port.
           await closeServer(ipv4);
-          continue;
         }
-        // No IPv6 loopback on this system, so `localhost` can only reach the IPv4 listener.
-        servers = [ipv4];
       }
     }
     if (servers === null) throw new Error("Microsoft loopback listener could not find a port.");
@@ -2465,7 +2468,6 @@ export class MicrosoftGraphProvider implements IntegrationProvider {
     const requestedScopes = [
       ...new Set(requestedCapabilities.map((capability) => CAPABILITY_SCOPES[capability])),
     ].toSorted();
-    await this.#clearPendingFlows();
     const flowId = NodeCrypto.randomUUID();
     const state = randomBase64Url(32);
     const codeVerifier = randomBase64Url(64);
@@ -2496,9 +2498,12 @@ export class MicrosoftGraphProvider implements IntegrationProvider {
       await this.#closeFlowListener(flow, true);
       throw new Error("Microsoft sign-in was superseded while starting.");
     }
-    // A concurrent connect may have started its own flow while this listener was binding.
-    await this.#clearPendingFlows();
+    // Replace earlier sign-ins only now that this one is listening, and with no await between the
+    // checks above and the swap, so close or disconnect cannot run in between.
+    const replaced = [...this.#pending.values()];
+    this.#pending.clear();
     this.#pending.set(flowId, flow);
+    for (const old of replaced) void this.#closeFlowListener(old, true);
     const authorizationUrl = new URL(`${this.#loginRoot}/authorize`);
     authorizationUrl.searchParams.set("client_id", this.#clientId);
     authorizationUrl.searchParams.set("response_type", "code");
@@ -2651,6 +2656,9 @@ export class MicrosoftGraphProvider implements IntegrationProvider {
       throw error;
     } finally {
       this.#polling.delete(flowId);
+      if (this.#pending.get(flowId) === flow && this.#flowExpired(flow)) {
+        void this.#removeFlow(flowId);
+      }
     }
   }
 
