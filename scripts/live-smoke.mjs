@@ -3,7 +3,7 @@
 //
 // Read-only is enforced twice: only tools the manifest marks `effect: "read"` (and the provider
 // marks readOnly) are invoked, and every outgoing request other than GET/HEAD is refused except
-// OAuth sign-in and token refresh. Results stay in memory; the report prints tool names, HTTP
+// OAuth and the fixed Graph free/busy lookup. Results stay in memory; the report prints tool names, HTTP
 // status and provider error codes only.
 import { spawnSync } from "node:child_process";
 import * as Fs from "node:fs";
@@ -164,6 +164,19 @@ export const PLANS = {
       ],
       ["microsoft365.calendar.events", () => window(14)],
       [
+        "microsoft365.calendar.meeting-times",
+        () => {
+          const start = new Date();
+          start.setUTCHours(16, 0, 0, 0);
+          return {
+            attendees: [],
+            start: start.toISOString(),
+            end: new Date(start.getTime() + 3_600_000).toISOString(),
+            durationMinutes: 30,
+          };
+        },
+      ],
+      [
         "microsoft365.calendar.event.get",
         (r) => ({
           eventId: need(r["microsoft365.calendar.events"]?.events?.[0]?.id, "calendar.events"),
@@ -317,7 +330,7 @@ async function providerErrorCode(response) {
 }
 
 /**
- * Wrap fetch so only GET/HEAD requests and OAuth token refreshes leave the process. Refused and
+ * Wrap fetch so only GET/HEAD requests and the fixed OAuth and Graph free/busy POSTs leave the process. Refused and
  * failed requests are recorded on `log` without bodies, queries or headers.
  */
 export function createReadOnlyFetch(realFetch, log) {
@@ -326,7 +339,11 @@ export function createReadOnlyFetch(realFetch, log) {
     const method = (init.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
     if (
       !["GET", "HEAD"].includes(method) &&
-      !(method === "POST" && TOKEN_ENDPOINTS.some((ok) => ok(url)))
+      !(
+        method === "POST" &&
+        (TOKEN_ENDPOINTS.some((ok) => ok(url)) ||
+          url.href === "https://graph.microsoft.com/v1.0/me/calendar/getSchedule")
+      )
     ) {
       log.refused.push({ method, url });
       throw new TypeError(`Read-only smoke refused ${method} ${url.host}`);
@@ -457,6 +474,12 @@ async function smokePlugin(pluginId, plan, log, report, { signInFirst }) {
       const started = Date.now();
       try {
         results[name] = await provider.invoke(name, args, context());
+        if (
+          name === "microsoft365.calendar.meeting-times" &&
+          results[name]?.checked?.length !== 1
+        ) {
+          return report(name, "FAIL", "Outlook could not check the organizer’s availability");
+        }
         if (expectRefusal) report(name, "FAIL", "completed without reaching the guarded request");
         else report(name, "PASS", `${Date.now() - started} ms`);
       } catch (error) {

@@ -50,9 +50,9 @@ CI job and adds no CI secrets.
   and save refreshed tokens there. Delete those items to sign the smoke out.
 - **Read-only, structurally.** It invokes only tools the manifest marks `effect: "read"` and the
   provider marks read-only, and `tests/live-smoke.test.mjs` fails when a read tool has no smoke
-  input. Every outgoing request other than GET/HEAD is refused, except OAuth sign-in and token
-  refresh. The Microsoft 365 mail-move probe runs the move's read-only folder check, then must be
-  refused at the move request itself; its message id does not exist.
+  input. Every outgoing request other than GET/HEAD is refused, except OAuth sign-in, token
+  refresh and the fixed Microsoft Graph free/busy lookup. The Microsoft 365 mail-move probe runs the move's
+  read-only folder check, then must be refused at the move request itself; its message id does not exist.
 - **Inputs** are bounded: small result limits, a 30-day calendar window, and samples (a Doc, a file
   you own, a message with an attachment, a file under 256 KB) taken from earlier list results. A
   tool is skipped when its sample does not exist in the account, its capability is not granted, or

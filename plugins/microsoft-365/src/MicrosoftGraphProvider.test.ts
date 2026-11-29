@@ -285,6 +285,10 @@ describe("MicrosoftGraphProvider contract", () => {
         { readOnly: false, destructive: false, idempotent: false },
       ],
       ["microsoft365.mail.draft.reply", { readOnly: false, destructive: false, idempotent: false }],
+      [
+        "microsoft365.calendar.meeting-times",
+        { readOnly: true, destructive: false, idempotent: true },
+      ],
       ["microsoft365.calendar.events", { readOnly: true, destructive: false, idempotent: true }],
       ["microsoft365.calendar.event.get", { readOnly: true, destructive: false, idempotent: true }],
       [
@@ -1777,6 +1781,106 @@ describe("MicrosoftGraphProvider tools", () => {
       'outlook.body-content-type="text"',
     );
     expect(calls.at(-1)?.init?.method).toBe("GET");
+  });
+
+  it("finds shared free time across offsets and marks an inaccessible calendar provisional", async () => {
+    const graph = provider(memorySecrets().service, async (input, init) => {
+      if (String(input).endsWith("/token")) {
+        const claims = Buffer.from(
+          JSON.stringify({
+            aud: "https://graph.microsoft.com",
+            tid: TEST_CONFIGURATION.tenantId,
+            oid: TEST_CONFIGURATION.clientId,
+            upn: "signin-only@example.edu",
+          }),
+        ).toString("base64url");
+        return jsonResponse({
+          ...tokenBody("offline_access Calendars.Read"),
+          [accessField]: `fixture.${claims}.fixture`,
+        });
+      }
+      expect(String(input)).toBe("https://graph.microsoft.com/v1.0/me/calendar/getSchedule");
+      expect(JSON.parse(String(init?.body))).toEqual({
+        schedules: ["organizer@example.edu", "guest@example.edu", "unknown@example.edu"],
+        startTime: { dateTime: "2026-12-01T17:00:00.000", timeZone: "UTC" },
+        endTime: { dateTime: "2026-12-01T18:00:00.000", timeZone: "UTC" },
+        availabilityViewInterval: 5,
+      });
+      return jsonResponse({
+        value: [
+          {
+            scheduleId: "Guest@example.edu",
+            availabilityView: "000110000002",
+            scheduleItems: [{ subject: "Private" }],
+          },
+          { scheduleId: "organizer@example.edu", availabilityView: "200000000000" },
+          {
+            scheduleId: "unknown@example.edu",
+            availabilityView: "000000000000",
+            error: { responseCode: "ErrorNoFreeBusyAccess" },
+          },
+        ],
+      });
+    });
+    await authorize(graph, ["calendar.read"]);
+    await expect(
+      graph.invoke("microsoft365.calendar.meeting-times", {
+        organizerAddress: "Organizer@example.edu",
+        attendees: ["guest@example.edu", "unknown@example.edu"],
+        start: "2026-12-01T09:00:00-08:00",
+        end: "2026-12-01T10:00:00-08:00",
+        durationMinutes: 30,
+      }),
+    ).resolves.toEqual({
+      checked: ["organizer@example.edu", "guest@example.edu"],
+      unknown: ["unknown@example.edu"],
+      provisional: true,
+      slots: [{ start: "2026-12-01T17:25:00.000Z", end: "2026-12-01T17:55:00.000Z" }],
+    });
+  });
+
+  it("offers at most three distinct meeting times backed by calendar availability", async () => {
+    const addresses = ["organizer@example.edu", "guest@example.edu"];
+    let schedules: Array<{ scheduleId: string; availabilityView: string }> = [];
+    const graph = provider(memorySecrets().service, async (input) =>
+      String(input).endsWith("/token")
+        ? jsonResponse(tokenBody("offline_access Calendars.Read"))
+        : jsonResponse({ value: schedules }),
+    );
+    await authorize(graph, ["calendar.read"]);
+    const findTimes = () =>
+      graph.invoke("microsoft365.calendar.meeting-times", {
+        organizerAddress: addresses[0],
+        attendees: [addresses[1]],
+        start: "2026-12-01T17:00:00Z",
+        end: "2026-12-01T18:00:00Z",
+        durationMinutes: 15,
+      });
+
+    await expect(findTimes()).resolves.toEqual({
+      checked: [],
+      unknown: addresses,
+      provisional: true,
+      slots: [],
+    });
+    schedules = addresses.map((scheduleId) => ({ scheduleId, availabilityView: "222222222222" }));
+    await expect(findTimes()).resolves.toEqual({
+      checked: addresses,
+      unknown: [],
+      provisional: false,
+      slots: [],
+    });
+    schedules = addresses.map((scheduleId) => ({ scheduleId, availabilityView: "000000000000" }));
+    await expect(findTimes()).resolves.toEqual({
+      checked: addresses,
+      unknown: [],
+      provisional: false,
+      slots: [
+        { start: "2026-12-01T17:00:00.000Z", end: "2026-12-01T17:15:00.000Z" },
+        { start: "2026-12-01T17:15:00.000Z", end: "2026-12-01T17:30:00.000Z" },
+        { start: "2026-12-01T17:30:00.000Z", end: "2026-12-01T17:45:00.000Z" },
+      ],
+    });
   });
 
   it("keeps calendar discovery light and reads one complete event", async () => {

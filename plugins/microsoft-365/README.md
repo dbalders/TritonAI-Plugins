@@ -12,7 +12,7 @@ capabilities.
 | `mail.read`         | Default | `Mail.Read`           | Search and read messages and attachments      |
 | `mail.draft.create` | Opt-in  | `Mail.ReadWrite`      | Create an unsent draft or in-thread reply     |
 | `mail.organize`     | Opt-in  | `Mail.ReadWrite`      | Create folders and move/archive messages      |
-| `calendar.read`     | Default | `Calendars.Read`      | Read calendar events and attachments          |
+| `calendar.read`     | Default | `Calendars.Read`      | Read events, attachments and shared free/busy |
 | `calendar.write`    | Opt-in  | `Calendars.ReadWrite` | Create or edit an event                       |
 | `chat.read`         | Default | `Chat.Read`           | List chats and read bounded message history   |
 | `chat.write`        | Opt-in  | `Chat.ReadWrite`      | Send plain text to an existing chat           |

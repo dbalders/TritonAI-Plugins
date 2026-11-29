@@ -5,7 +5,7 @@
   "id": "microsoft-365",
   "name": "Microsoft 365",
   "description": "Read mail, calendars, chats, and OneDrive files, and opt in to narrowly scoped Microsoft Graph writes.",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "provider": "microsoft-graph",
   "capabilities": [
     {
@@ -29,7 +29,7 @@
     {
       "id": "calendar.read",
       "displayName": "Read calendars",
-      "description": "Read calendar events. No create, edit, or delete access.",
+      "description": "Read calendar events and attendee free/busy. No create, edit, or delete access.",
       "access": "default"
     },
     {
@@ -125,6 +125,13 @@
       "displayName": "Read mail attachment",
       "description": "Read one attachment from one Microsoft 365 mail message: extracted text for PDF and Word files, text for text files, and image data for images. Executables, scripts, and other active or binary content return metadata only.",
       "capabilities": ["mail.read"],
+      "effect": "read"
+    },
+    {
+      "name": "microsoft365.calendar.meeting-times",
+      "displayName": "Find meeting times",
+      "description": "Suggest shared meeting times using the organizer’s and attendees’ Outlook free/busy availability.",
+      "capabilities": ["calendar.read"],
       "effect": "read"
     },
     {
@@ -255,7 +262,7 @@
     },
     {
       "name": "outlook-calendar",
-      "description": "Read, create, or edit Outlook calendar events through TritonAI Harness. Use when the user asks about their Outlook schedule or requests a new or changed calendar event.",
+      "description": "Read, create, or edit Outlook calendar events and find shared meeting times from attendee availability.",
       "capabilities": ["calendar.read", "calendar.write"]
     },
     {
