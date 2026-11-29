@@ -1785,8 +1785,20 @@ describe("MicrosoftGraphProvider tools", () => {
 
   it("finds shared free time across offsets and marks an inaccessible calendar provisional", async () => {
     const graph = provider(memorySecrets().service, async (input, init) => {
-      if (String(input).endsWith("/token"))
-        return jsonResponse(tokenBody("offline_access Calendars.Read"));
+      if (String(input).endsWith("/token")) {
+        const claims = Buffer.from(
+          JSON.stringify({
+            aud: "https://graph.microsoft.com",
+            tid: TEST_CONFIGURATION.tenantId,
+            oid: TEST_CONFIGURATION.clientId,
+            upn: "signin-only@example.edu",
+          }),
+        ).toString("base64url");
+        return jsonResponse({
+          ...tokenBody("offline_access Calendars.Read"),
+          [accessField]: `fixture.${claims}.fixture`,
+        });
+      }
       expect(String(input)).toBe("https://graph.microsoft.com/v1.0/me/calendar/getSchedule");
       expect(JSON.parse(String(init?.body))).toEqual({
         schedules: ["organizer@example.edu", "guest@example.edu", "unknown@example.edu"],

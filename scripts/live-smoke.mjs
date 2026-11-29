@@ -474,6 +474,12 @@ async function smokePlugin(pluginId, plan, log, report, { signInFirst }) {
       const started = Date.now();
       try {
         results[name] = await provider.invoke(name, args, context());
+        if (
+          name === "microsoft365.calendar.meeting-times" &&
+          results[name]?.checked?.length !== 1
+        ) {
+          return report(name, "FAIL", "Outlook could not check the organizer’s availability");
+        }
         if (expectRefusal) report(name, "FAIL", "completed without reaching the guarded request");
         else report(name, "PASS", `${Date.now() - started} ms`);
       } catch (error) {

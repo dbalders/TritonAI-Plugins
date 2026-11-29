@@ -242,7 +242,7 @@ const MeetingTimesInput = Schema.Struct({
   }),
   organizerAddress: Schema.optionalKey(EmailAddress).annotate({
     description:
-      "Only needed if the connected account's address is unavailable. Ask the user for their organizer address.",
+      "Organizer mailbox email confirmed by the user if their sign-in address is missing or differs from their Outlook mailbox.",
   }),
   start: Schema.String.check(Schema.isMaxLength(64)).annotate({
     description: "Start of one working-hours window, ISO 8601 with offset.",
@@ -3470,7 +3470,7 @@ export class MicrosoftGraphProvider implements IntegrationProvider {
     if (toolName === "microsoft365.calendar.meeting-times") {
       this.#requireCapability(access, "calendar.read");
       const values = await decodeMeetingTimesInput(input, { onExcessProperty: "error" });
-      const organizer = access.account?.address ?? values.organizerAddress;
+      const organizer = values.organizerAddress ?? access.account?.address;
       if (!organizer)
         throw new IntegrationProviderPublicError(
           "The connected organizer address is unavailable. Supply your organizer email address.",

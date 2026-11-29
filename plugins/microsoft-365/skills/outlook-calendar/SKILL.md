@@ -9,6 +9,8 @@ Use the narrow calendar tool that matches the request:
 
 - For meeting suggestions, use `microsoft365.calendar.meeting-times`. Resolve each attendee to an
   exact email address and ask about ambiguous names. The tool includes the connected organizer.
+  If the organizer’s sign-in address is unavailable or Outlook cannot check it, ask for their
+  mailbox email and retry with `organizerAddress`.
   Use one local working-hours window per day, with explicit UTC offsets for those dates, and the
   requested duration. For a week, try additional weekdays until you have enough options or exhaust
   the range. State any assumed working hours. Present suggestions in the user's time zone.
