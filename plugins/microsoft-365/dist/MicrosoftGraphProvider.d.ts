@@ -116,6 +116,20 @@ export declare const MICROSOFT_GRAPH_TOOLS: readonly [{
     readonly idempotent: true;
     readonly openWorld: true;
 }, {
+    readonly name: "microsoft365.calendar.meeting-times";
+    readonly description: "Find up to three non-overlapping meeting options in one working-hours window using Outlook free/busy for the organizer and named attendees. Times are UTC. Options are provisional if any schedule is unknown.";
+    readonly input: Schema.Struct<{
+        readonly attendees: Schema.$Array<Schema.String>;
+        readonly organizerAddress: Schema.optionalKey<Schema.String>;
+        readonly start: Schema.String;
+        readonly end: Schema.String;
+        readonly durationMinutes: Schema.Int;
+    }>;
+    readonly readOnly: true;
+    readonly destructive: false;
+    readonly idempotent: true;
+    readonly openWorld: true;
+}, {
     readonly name: "microsoft365.calendar.events";
     readonly description: "Read Microsoft 365 calendar events through a fixed bounded projection; every non-null preview is marked previewIsPartial.";
     readonly input: Schema.Struct<{
@@ -430,6 +444,20 @@ export declare class MicrosoftGraphProvider implements IntegrationProvider {
             readonly messageId: Schema.String;
             readonly attachmentId: Schema.String;
             readonly reviewSourceAsText: Schema.optionalKey<Schema.Boolean>;
+        }>;
+        readonly readOnly: true;
+        readonly destructive: false;
+        readonly idempotent: true;
+        readonly openWorld: true;
+    }, {
+        readonly name: "microsoft365.calendar.meeting-times";
+        readonly description: "Find up to three non-overlapping meeting options in one working-hours window using Outlook free/busy for the organizer and named attendees. Times are UTC. Options are provisional if any schedule is unknown.";
+        readonly input: Schema.Struct<{
+            readonly attendees: Schema.$Array<Schema.String>;
+            readonly organizerAddress: Schema.optionalKey<Schema.String>;
+            readonly start: Schema.String;
+            readonly end: Schema.String;
+            readonly durationMinutes: Schema.Int;
         }>;
         readonly readOnly: true;
         readonly destructive: false;

@@ -15,7 +15,7 @@ test("the live smoke covers exactly each plugin's manifest read tools", () => {
   }
 });
 
-test("the live smoke refuses every request except reads and token refreshes", async () => {
+test("the live smoke permits read-only schedule queries and refuses mutations", async () => {
   const log = { failures: [], refused: [] };
   const sent = [];
   const guarded = createReadOnlyFetch(async (input, init) => {
@@ -24,6 +24,7 @@ test("the live smoke refuses every request except reads and token refreshes", as
   }, log);
   await guarded("https://graph.microsoft.com/v1.0/me/messages");
   await guarded("https://oauth2.googleapis.com/token", { method: "POST" });
+  await guarded("https://graph.microsoft.com/v1.0/me/calendar/getSchedule", { method: "POST" });
   for (const [url, method] of [
     ["https://graph.microsoft.com/v1.0/me/messages/x/move", "POST"],
     ["https://www.googleapis.com/drive/v3/files/x", "PATCH"],
@@ -36,7 +37,7 @@ test("the live smoke refuses every request except reads and token refreshes", as
     guarded(new Request("https://gmail.googleapis.com/x", { method: "PUT" })),
     TypeError,
   );
-  assert.deepEqual(sent, ["GET", "POST"]);
+  assert.deepEqual(sent, ["GET", "POST", "POST"]);
   assert.equal(log.refused.length, 5);
 });
 

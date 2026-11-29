@@ -1,12 +1,19 @@
 ---
 name: outlook-calendar
-description: Read, create, or edit Outlook calendar events through TritonAI Harness. Use when the user asks about their Outlook schedule or requests a new or changed calendar event.
+description: Read, create, or edit Outlook calendar events and find shared meeting times from attendee availability.
 ---
 
 # Outlook Calendar
 
 Use the narrow calendar tool that matches the request:
 
+- For meeting suggestions, use `microsoft365.calendar.meeting-times`. Resolve each attendee to an
+  exact email address and ask about ambiguous names. The tool includes the connected organizer.
+  Use one local working-hours window per day, with explicit UTC offsets for those dates, and the
+  requested duration. For a week, try additional weekdays until you have enough options or exhaust
+  the range. State any assumed working hours. Present suggestions in the user's time zone.
+  Name anyone in `unknown` and label their options provisional. If nobody could be checked, say so.
+  A request for suggestions ends with the options.
 - Use `microsoft365.calendar.events` for a bounded date range.
 - Use `microsoft365.calendar.event.get` with an exact event ID when the projected event body is
   needed.
