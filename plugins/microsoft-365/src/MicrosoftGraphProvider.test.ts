@@ -1839,6 +1839,50 @@ describe("MicrosoftGraphProvider tools", () => {
     });
   });
 
+  it("offers at most three distinct meeting times backed by calendar availability", async () => {
+    const addresses = ["organizer@example.edu", "guest@example.edu"];
+    let schedules: Array<{ scheduleId: string; availabilityView: string }> = [];
+    const graph = provider(memorySecrets().service, async (input) =>
+      String(input).endsWith("/token")
+        ? jsonResponse(tokenBody("offline_access Calendars.Read"))
+        : jsonResponse({ value: schedules }),
+    );
+    await authorize(graph, ["calendar.read"]);
+    const findTimes = () =>
+      graph.invoke("microsoft365.calendar.meeting-times", {
+        organizerAddress: addresses[0],
+        attendees: [addresses[1]],
+        start: "2026-12-01T17:00:00Z",
+        end: "2026-12-01T18:00:00Z",
+        durationMinutes: 15,
+      });
+
+    await expect(findTimes()).resolves.toEqual({
+      checked: [],
+      unknown: addresses,
+      provisional: true,
+      slots: [],
+    });
+    schedules = addresses.map((scheduleId) => ({ scheduleId, availabilityView: "222222222222" }));
+    await expect(findTimes()).resolves.toEqual({
+      checked: addresses,
+      unknown: [],
+      provisional: false,
+      slots: [],
+    });
+    schedules = addresses.map((scheduleId) => ({ scheduleId, availabilityView: "000000000000" }));
+    await expect(findTimes()).resolves.toEqual({
+      checked: addresses,
+      unknown: [],
+      provisional: false,
+      slots: [
+        { start: "2026-12-01T17:00:00.000Z", end: "2026-12-01T17:15:00.000Z" },
+        { start: "2026-12-01T17:15:00.000Z", end: "2026-12-01T17:30:00.000Z" },
+        { start: "2026-12-01T17:30:00.000Z", end: "2026-12-01T17:45:00.000Z" },
+      ],
+    });
+  });
+
   it("keeps calendar discovery light and reads one complete event", async () => {
     const secrets = memorySecrets();
     const calls: string[] = [];
